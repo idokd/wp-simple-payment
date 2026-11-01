@@ -416,7 +416,9 @@ class Cardcom extends Engine {
       $post[ 'UserName' ] = $this->username;
     }
 
-    if ($this->param( 'recurring_terminal' ) ) $post[ 'RecurringPayments.ChargeInTerminal' ] = $this->param( 'recurring_terminal' );
+    // The setting is saved as 'reurring_terminal'; 'recurring_terminal' kept for anything set programmatically.
+    $recurring_terminal = $this->param( 'reurring_terminal' ) ? : $this->param( 'recurring_terminal' );
+    if ( $recurring_terminal ) $post[ 'RecurringPayments.ChargeInTerminal' ] = $recurring_terminal;
     $post[ 'Operation' ] = $this->param( 'reurring_operation' );
     $post[ 'LowProfileDealGuid' ] = isset($params[ 'lowprofilecode' ]) ? $params[ 'lowprofilecode' ] : $params[ 'transaction_id' ];
     
