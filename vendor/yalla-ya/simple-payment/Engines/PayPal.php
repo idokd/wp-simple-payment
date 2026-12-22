@@ -12,6 +12,7 @@ use PayPal\Api\PaymentExecution;
 use PayPal\Api\RedirectUrls;
 use PayPal\Api\Transaction;
 use PayPal\Auth\OAuthTokenCredential;
+use PayPal\Exception\PayPalConnectionException;
 use PayPal\Rest\ApiContext;
 
 if (!defined("ABSPATH")) {
@@ -81,14 +82,38 @@ class PayPal extends Engine {
     // Fail closed: confirm with PayPal that the payment is actually approved before
     // accepting it. A forged callback (or engine=PayPal spoof) must not complete an order.
     if ( !$this->transaction || !$this->context ) return( false );
-    $payment = Payment::get( $this->transaction, $this->context );
+    $payment = $this->lookup();
     // The payer approved it on PayPal, it still has to be executed to be charged.
     if ( $payment && $payment->getState() == 'created' && !empty( $_REQUEST['PayerID'] ) && is_string( $_REQUEST['PayerID'] ) && $this->amount_matches( $payment, $params ) ) {
       $execution = new PaymentExecution();
       $execution->setPayerId( sanitize_text_field( $_REQUEST['PayerID'] ) );
-      $payment = $payment->execute( $execution, $this->context );
+      try {
+        $payment = $payment->execute( $execution, $this->context );
+      } catch ( \Exception $e ) {
+        // The payer may have been charged all the same: a timeout, or another return of
+        // the same customer got here first. Only PayPal can tell.
+        $payment = $this->lookup();
+        $state = $payment ? $payment->getState() : null;
+        if ( $state == 'failed' || ( $state != 'approved' && self::declined( $e ) ) ) throw $e;
+      }
     }
+    // Anything but approved leaves the transaction pending, for the cron to verify.
     return( $this->approved( $payment, $params ) );
+  }
+
+  // The payment as PayPal has it now, or null when it cannot be retrieved.
+  protected function lookup() {
+    try {
+      return( Payment::get( $this->transaction, $this->context ) );
+    } catch ( \Exception $e ) {
+      return( null );
+    }
+  }
+
+  // PayPal refused to charge the payer, as opposed to an unknown outcome.
+  protected static function declined( $e ) {
+    $error = $e instanceof PayPalConnectionException ? json_decode( (string) $e->getData(), true ) : null;
+    return( isset( $error[ 'name' ] ) && $error[ 'name' ] === 'INSTRUMENT_DECLINED' );
   }
 
   public function process($params) {

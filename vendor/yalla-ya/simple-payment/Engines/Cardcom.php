@@ -124,11 +124,25 @@ class Cardcom extends Engine {
     if ( !empty( $response[ 'ReturnValue' ] ) && !empty( $transaction[ 'payment_id' ] ) && $response[ 'ReturnValue' ] != $transaction[ 'payment_id' ] ) return( false );
     $operation = intval( $response[ 'Operation' ] ?? 0 );
     if ( $operation == 4 ) return( false ); // suspended deal, not charged
+    if ( !$this->sum_matches( $response, $operation, $transaction ) ) return( false );
     // OperationResponse already covers the deal; when its own code is returned ( Cardcom
     // spells it both ways ) it has to agree.
     $deal = $operation == 3 ? ( $response[ 'SuspendedDealResponseCode' ] ?? '0' ) : ( $response[ 'DealResponse' ] ?? $response[ 'DealRespone' ] ?? '0' );
     if ( $deal === '0' && !empty( $response[ 'InternalDealNumber' ] ) ) $this->confirmation_code = $response[ 'InternalDealNumber' ];
     return( $this->confirmation_code ? true : false );
+  }
+
+  // Cardcom documents ExtShvaParams.Sum36 as "the amount a customer paid in pennies - in the
+  // same currency" ( parse_str turns the dot into an underscore ). It is compared when
+  // returned, for an operation that charges the card.
+  protected function sum_matches( $response, $operation, $transaction ) {
+    $sum = $response[ 'ExtShvaParams_Sum36' ] ?? null;
+    if ( !in_array( $operation, [ 1, 2 ] ) || !is_numeric( $sum ) || !(float) ( $transaction[ 'amount' ] ?? 0 ) ) return( true );
+    // Not documented: whether it is the whole deal or one payment in installments, and what
+    // it is for currencies without 100 subunits.
+    if ( intval( $response[ 'ExtShvaParams_FirstPaymentSum78' ] ?? 0 ) || intval( $response[ 'ExtShvaParams_ConstPayment86' ] ?? 0 ) || intval( $response[ 'ExtShvaParams_NumberOfPayments94' ] ?? 0 ) > 1 ) return( true );
+    if ( in_array( $transaction[ 'currency' ] ?? null, [ 'JPY', 'JOD' ] ) ) return( true );
+    return( self::matches( $transaction, $sum / 100 ) );
   }
 
   public function feedback( $params ) {
