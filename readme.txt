@@ -129,6 +129,8 @@ I hope it is useful for you and look forward to reading your reviews! 😉 Thank
 * Security: hardened redirects and the output of the admin screens.
 * Changed: customers are only redirected to this site, the configured Redirect URL, urls set in your shortcodes, blocks and integrations, and the domains listed in "Safe Redirect Domains". If you override the form templates in your theme and redirect to another domain, add that domain to the list.
 * Fixed (PayPal): a payment approved by the customer through the PayPal API is now executed upon return.
+* Fixed (Cardcom): the "Direct Debit Terminal" setting is now sent to Cardcom when a standing order is created. Until now it was ignored and standing orders were always created on the main terminal. Please check the value of this setting before updating: new standing orders will start using it. Existing standing orders are not changed.
+* Fixed (Cardcom): a monthly payment creates its standing order only once, also when the status callback and the customer's return arrive together. If Cardcom does not give a clear answer, the payment stays successful, the standing order is not requested again, and the transaction history asks you to check it in Cardcom.
 
 = 2.5.23 =
 * Fixed (Cardcom): monthly (recurring / standing order) payments no longer skip creating the Cardcom standing order. Since 2.5.6 the plugin stops processing a payment once Cardcom's status callback has marked it successful, so with "Process Recurring Upon" set to Post Process the standing order was never created. It is now created by whichever path (status callback or customer return) completes the payment first, so the setting no longer affects whether it is created.

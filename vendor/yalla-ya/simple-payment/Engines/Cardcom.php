@@ -184,11 +184,50 @@ class Cardcom extends Engine {
   // Create the provider standing order from whichever path completes the payment first:
   // the plugin skips the other path once the payment is marked successful, so honouring
   // recurr_at here would leave monthly payments with no standing order.
-  // ponytail: status + return arriving concurrently could both get here; add a per-payment lock if that shows up.
+  //
+  // Both can get here at once, so a lock per deal allows a single attempt. Cardcom offers no
+  // way to look a standing order up by its deal, nor does it document refusing a second one
+  // for the same deal. An attempt whose outcome is unknown ( timeout, unreadable answer,
+  // crash ) is therefore never repeated, but left in the transaction history for the merchant
+  // to check. Only a refusal by Cardcom releases the lock. The payment itself was charged and
+  // verified before, so none of this fails it.
   protected function maybe_recur( $params ) {
     if ( $this->param( 'reurring' ) != 'provider' ) return;
     if ( !isset( $this->indicator[ 'Operation' ], $params[ 'payments' ] ) || $this->indicator[ 'Operation' ] != 2 || $params[ 'payments' ] != 'monthly' ) return;
-    $this->recur_by_provider( $params );
+    if ( !$this->transaction ) return;
+    global $wpdb;
+    $lock = 'sp_cardcom_recur_' . md5( $this->transaction );
+    // Not add_option(): it updates an existing row, so two callers could both succeed.
+    $locked = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} ( option_name, option_value, autoload ) VALUES ( %s, %s, 'no' )", $lock, time() ) );
+    if ( !$locked ) {
+      // The value is the time an attempt started, or its result: 'created' / 'unknown'.
+      $started = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $lock ) );
+      if ( is_numeric( $started ) && time() - $started > 600 && $wpdb->update( $wpdb->options, [ 'option_value' => 'unknown' ], [ 'option_name' => $lock, 'option_value' => $started ] ) ) $this->recur_log( __( 'Standing order: an earlier attempt never finished. Check in Cardcom whether it exists, it will not be created again.', 'simple-payment' ) );
+      if ( $started === null ) $this->recur_log( __( 'Standing order: could not be locked, so it was not created by this request. Check in Cardcom whether it exists.', 'simple-payment' ) );
+      return;
+    }
+    // Logged first, so that a crash leaves a trace as well.
+    $this->recur_log( __( 'Standing order: requesting it from Cardcom. If no result follows, check in Cardcom whether it exists.', 'simple-payment' ) );
+    try {
+      $response = $this->recur_by_provider( $params );
+      $code = $response[ 'ResponseCode' ] ?? null;
+      $error = null;
+    } catch ( Exception $e ) {
+      $code = null;
+      $error = $e->getMessage();
+    }
+    if ( is_numeric( $code ) && $code != 0 ) {
+      $wpdb->delete( $wpdb->options, [ 'option_name' => $lock ] );
+      $this->recur_log( __( 'Standing order: refused by Cardcom, it was not created.', 'simple-payment' ), $code );
+      return;
+    }
+    $wpdb->update( $wpdb->options, [ 'option_value' => is_numeric( $code ) ? 'created' : 'unknown' ], [ 'option_name' => $lock ] );
+    if ( !is_numeric( $code ) ) $this->recur_log( __( 'Standing order: outcome unknown. Check in Cardcom whether it exists, it will not be created again.', 'simple-payment' ), null, $error );
+  }
+
+  protected function recur_log( $description, $status = null, $response = null ) {
+    // The transaction log can be disabled in the settings.
+    if ( !$this->save( [ 'url' => ':standing_order', 'status' => $status, 'description' => $description, 'response' => $response ] ) ) error_log( 'Simple Payment, Cardcom deal ' . $this->transaction . ': ' . $description );
   }
 
   public function post_process($params) {
@@ -389,7 +428,9 @@ class Cardcom extends Engine {
       $post[ 'UserName' ] = $this->username;
     }
 
-    if ($this->param( 'recurring_terminal' ) ) $post[ 'RecurringPayments.ChargeInTerminal' ] = $this->param( 'recurring_terminal' );
+    // The setting is saved as 'reurring_terminal'; 'recurring_terminal' kept for anything set programmatically.
+    $recurring_terminal = $this->param( 'reurring_terminal' ) ? : $this->param( 'recurring_terminal' );
+    if ( $recurring_terminal ) $post[ 'RecurringPayments.ChargeInTerminal' ] = $recurring_terminal;
     $post[ 'Operation' ] = $this->param( 'reurring_operation' );
     $post[ 'LowProfileDealGuid' ] = $params[ 'transaction_id' ];
     
@@ -468,7 +509,7 @@ class Cardcom extends Engine {
     $this->save([
       'transaction_id' => $this->transaction,
       'url' => $this->api[ 'recurring_request' ],
-      'status' => isset($response[ 'ResponseCode' ]) ? $response[ 'ResponseCode' ] : $response[ 'response_code' ],
+      'status' => $response[ 'ResponseCode' ] ?? null,
       'description' => isset($response[ 'Description' ]) ? $response[ 'Description' ] : null,
       'request' => json_encode($post),
       'response' => json_encode($response)
