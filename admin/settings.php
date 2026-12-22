@@ -141,7 +141,8 @@ $sp_settings = [
 		'type' => 'check'
 	],
 	'safe_redirect_domains' => [ // Redirect URL
-		'title' => __( 'Safe Redirect Domains', 'simple-payment' ) 
+		'title' => __( 'Safe Redirect Domains', 'simple-payment' ),
+		'description' => __( 'Comma separated domains customers may be sent to after a payment, besides this site, the redirect url set here and those set in your shortcodes and blocks.', 'simple-payment' )
 	],
 	'transaction_log_disabled' => [ // Redirect URL
 		'title' => __( 'Transaction Log Disabled', 'simple-payment' ),

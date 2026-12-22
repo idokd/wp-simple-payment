@@ -67,8 +67,14 @@ class PayMe extends Engine {
     return( $url . ( strpos( $url, '?') ? '&' : '?' ) . ( $qry ? '&' . http_build_query( $qry ) : '' ) );
   }
 
+  public function transaction_id( $params ) {
+    return( isset( $params[ 'payme_sale_id' ] ) && $params[ 'payme_sale_id' ] ? $params[ 'payme_sale_id' ] : false );
+  }
+
   public function verify( $transaction ) {
     $this->transaction = $transaction[ 'transaction_id' ];
+    $this->confirmation_code = null;
+    if ( !$this->transaction ) return( false );
     $json = [
       'seller_payme_id' => $this->password,
       'sale_payme_id' => $this->transaction,
@@ -80,44 +86,48 @@ class PayMe extends Engine {
           [ 'Content-Type: application/json' ], 
           false ),
         true );
-    if ( $response[ 'items_count' ] && $response[ 'items' ]  ) {
+    if ( !empty( $response[ 'items_count' ] ) && !empty( $response[ 'items' ][ 0 ] ) ) {
       $response = $response[ 'items' ][ 0 ];
     }
     $this->save( [
       'transaction_id' => $this->transaction,
       'url' => $this->api[ 'get-transactions' ],
-      'status' => isset( $response[ 'transaction_error_code' ] ) ? ( $response[ 'transaction_error_code' ] == '20000' ? 0 : $response[ 'transaction_error_code' ] ) : $response[ 'transaction_error_code' ],
-      'description' => isset( $response[ 'transaction_error_text' ] ) ? $response[ 'transaction_error_text' ] : $response[ 'transaction_error_text' ],
+      'status' => isset( $response[ 'transaction_error_code' ] ) ? ( $response[ 'transaction_error_code' ] == '20000' ? 0 : $response[ 'transaction_error_code' ] ) : null,
+      'description' => isset( $response[ 'transaction_error_text' ] ) ? $response[ 'transaction_error_text' ] : null,
       'request' => json_encode( $json ),
       'response' => json_encode( $response )
     ]);
-    $this->confirmation_code = isset( $response[ 'transaction_error_code' ] ) && $response[ 'transaction_error_code' ] == '20000' ? $response[ 'sale_auth_number' ] : false;
+    // The sale must be the one we asked about, for the amount ( reported in cents ) and
+    // currency we stored. PayMe does not document these fields for get-transactions ( they
+    // are for get-sales ), so they are compared whenever they are returned.
+    if ( isset( $response[ 'sale_payme_id' ] ) && $response[ 'sale_payme_id' ] !== $this->transaction ) return( false );
+    if ( !self::matches( $transaction, isset( $response[ 'sale_price' ] ) ? $response[ 'sale_price' ] / 100 : null, $response[ 'sale_currency' ] ?? null ) ) return( false );
+    $this->confirmation_code = isset( $response[ 'transaction_error_code' ] ) && $response[ 'transaction_error_code' ] == '20000' && !empty( $response[ 'sale_auth_number' ] ) ? $response[ 'sale_auth_number' ] : false;
     return( $this->confirmation_code ? true : false );
     //throw new Exception( isset( $response[ 'transaction_error_text' ] ) ? $response[ 'transaction_error_text' ] : $response[ 'transaction_error_code' ], $response[ 'transaction_error_code' ] );
   }
 
   public function status( $params ) {
     parent::status( $params );
-    $this->transaction = $params[ 'payme_sale_id' ];
-    $this->confirmation_code = isset( $params[ 'payme_transaction_auth_number' ] ) ? $params[ 'payme_transaction_auth_number' ] : $params[ 'payme_transaction_auth_number' ];
+    $this->transaction = $params[ 'transaction_id' ];
     $this->save( [
       'transaction_id' => $this->transaction,
       'url' => $_SERVER[ 'REQUEST_URI' ],
-      'status' => isset( $params[ 'status_error_code' ] ) ? $params[ 'status_error_code' ] : $params[ 'status_error_code' ],
-      'description' => isset( $params[ 'status_error_details' ] ) ? $params[ 'status_error_details' ] : $params[ 'status_error_code' ],
+      'status' => isset( $params[ 'status_error_code' ] ) ? $params[ 'status_error_code' ] : null,
+      'description' => isset( $params[ 'status_error_details' ] ) ? $params[ 'status_error_details' ] : null,
       'request' => json_encode( $_REQUEST ),
       'response' => null
     ] );
-    // payme_signature
-    //$signature = md5($payme_client_key . $payme_merchant_secret . $payme_transaction_id . $params['payme_sale_id']);
-    return( $this->confirmation_code );
+    // Fail closed: the callback is only a hint, ask PayMe about the sale of this transaction.
+    // TODO: also check payme_signature, once its formula is confirmed with PayMe
+    return( $this->verify( $params ) ? $this->confirmation_code : false );
   }
 
   public function post_process( $params ) {
     // Bind to the sale id stored for THIS transaction (pre_process recorded it as the
     // transaction_id), not the payme_sale_id in the request - otherwise a caller could
     // point verification at an unrelated successful sale.
-    $sale_id = isset( $params[ 'transaction_id' ] ) && $params[ 'transaction_id' ] ? $params[ 'transaction_id' ] : ( isset( $_REQUEST[ 'payme_sale_id' ] ) ? sanitize_text_field( $_REQUEST[ 'payme_sale_id' ] ) : null );
+    $sale_id = isset( $params[ 'transaction_id' ] ) && $params[ 'transaction_id' ] ? $params[ 'transaction_id' ] : null;
     $this->transaction = $sale_id;
     $response = $_REQUEST;
 
@@ -133,7 +143,7 @@ class PayMe extends Engine {
     // Fail closed: confirm with PayMe (get-transactions) that the sale actually
     // succeeded (transaction_error_code 20000) instead of trusting the request
     // status / auth number. verify() sets the confirmation code from the API response.
-    return( (bool) $this->verify( [ 'transaction_id' => $sale_id ] ) );
+    return( (bool) $this->verify( $params ) );
   }
 
   public function pre_process($params) {

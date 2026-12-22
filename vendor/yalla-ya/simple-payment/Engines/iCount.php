@@ -458,13 +458,16 @@ class iCount extends Engine {
 
     public function verify( $transaction ) {
       $this->transaction = $transaction[ 'transaction_id' ];
+      // The lookup is by client name, email and confirmation code. Without the code it could
+      // find any other payment of the same client.
+      if ( empty( $transaction[ 'confirmation_code' ] ) ) return( false );
       $post = [];
       $post[ 'cid' ] = $this->param( 'business' );
       $post[ 'user' ] = $this->param( 'username' );
       $this->password = $this->param( 'password' );
       $post[ 'pass' ] = $this->password;
-      $post[ 'client_name' ] = $transaction[ 'card_owner' ];
-      $post[ 'email' ] = $transaction[ 'email' ];
+      $post[ 'client_name' ] = $transaction[ 'card_owner' ] ?? '';
+      $post[ 'email' ] = $transaction[ 'email' ] ?? '';
       $post[ 'confirmation_code' ] = $transaction[ 'confirmation_code' ];
       $status = $this->post( $this->api[ 'verify' ], $post );
       $response = json_decode( $status, true );

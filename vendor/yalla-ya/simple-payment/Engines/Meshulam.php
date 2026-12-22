@@ -60,8 +60,19 @@ class Meshulam extends Engine {
     return( $params[ 'url' ] );
   }
 
+  public function payment_id( $params ) {
+    $payment_id = parent::payment_id( $params );
+    return( $payment_id ? : ( $params[ 'data' ][ 'customFields' ][ 'cField1' ] ?? false ) );
+  }
+
+  public function transaction_id( $params ) {
+    return( isset( $params[ 'data' ][ 'processId' ], $params[ 'data' ][ 'processToken' ] ) ? $this->trans_id( $params[ 'data' ] ) : false );
+  }
+
   public function verify( $transaction = null ) {
     if ( $transaction ) $this->transaction = $transaction[ 'transaction_id' ];
+    $this->confirmation_code = null;
+    if ( !$this->transaction ) return( false );
     $ids = explode( '-', $this->transaction );
     $method = isset( $ids[ 2 ] ) ? $ids[ 2 ] : 2;
     switch( $method ) {
@@ -77,13 +88,13 @@ class Meshulam extends Engine {
     $params = [
       'pageCode' => $password, // TODO: check if method = bit/direct debit to validate bit transactions
       'processId' => $ids[ 0 ],
-      'processToken' => $ids[ 1 ],
+      'processToken' => $ids[ 1 ] ?? '',
     ];
     $status = $this->post( $this->api[ 'getPaymentProcessInfo' ], $params ); 
     $status = json_decode( $status, true );
     $response = $status[ 'data' ];
-    $data = isset( $response[ 'transactions' ] ) ? $response[ 'transactions' ][ 0 ] : null;
-    if ( isset( $data[ 'asmachta' ] ) && $data[ 'asmachta' ] ) {
+    $data = isset( $response[ 'transactions' ] ) ? ( $response[ 'transactions' ][ 0 ] ?? null ) : null;
+    if ( isset( $status[ 'status' ] ) && $status[ 'status' ] == 1 && isset( $data[ 'asmachta' ] ) && $data[ 'asmachta' ] ) {
       $this->confirmation_code = $data[ 'asmachta' ];
     }
     $this->save( [
@@ -106,41 +117,32 @@ class Meshulam extends Engine {
 
   public function status( $params ) {
     parent::status( $params );
-    $info = $params[ 'data' ];
-    $this->transaction = $this->trans_id( $info );
+    $info = is_array( $params[ 'data' ] ?? null ) ? $params[ 'data' ] : [];
+    // Always the process opened for this transaction, whatever the request says
+    $this->transaction = $params[ 'transaction_id' ];
+    $ids = explode( '-', (string) $this->transaction );
+    $genuine = isset( $ids[ 1 ], $info[ 'processId' ], $info[ 'processToken' ] ) && $info[ 'processId' ] == $ids[ 0 ] && $info[ 'processToken' ] === $ids[ 1 ];
     //if ( $params[ 'status' ] != 1 ) 
       //throw new Exception( isset( $params[ 'err' ] ) ? $params[ 'err' ][ 'message' ] : $params[ 'status' ], $params[ 'err' ][ 'id' ] );
       
-    $token = null;
-    if ( isset( $info[ 'cardToken' ] ) && $info[ 'cardToken' ] ) {
-      $token = [
-          'token' => $info[ 'cardToken' ],
-          SimplePayment::CARD_OWNER => $info[ 'fullName' ],
-          SimplePayment::CARD_EXPIRY_YEAR => substr( $info[ 'cardExp' ], 2 ),
-          SimplePayment::CARD_EXPIRY_MONTH => substr( $info[ 'cardExp' ], 0, 2 ),
-          'card_type' => $info[ 'cardType' ],
-          'expiry' => $info[ 'cardExp' ],
-          'brand' => $info[ 'cardBrand' ],
-          'suffix' => $info[ 'cardSuffix' ],
-      ];
-    }
     $data = [
       'transaction_id' => $this->transaction,
-      'payment_id' => $info[ 'customFields' ][ 'cField1' ],
+      'payment_id' => $params[ 'payment_id' ],
       'url' => $_SERVER[ 'REQUEST_URI' ],
-      'status' => isset( $params[ 'status' ] ) && $params[ 'status' ] ? $params[ 'status' ] : $params[ 'err' ][ 'id' ],
+      'status' => isset( $params[ 'status' ] ) && $params[ 'status' ] ? $params[ 'status' ] : ( $params[ 'err' ][ 'id' ] ?? null ),
       'description' => isset( $params[ 'err' ] ) && isset( $params[ 'err' ][ 'message' ] ) ? $params[ 'err' ][ 'message' ] : null,
       'request' => json_encode( $_REQUEST ),
       'response' => null
     ];
-    if ( $token ) $data[ 'token' ] = $token;
     $this->save( $data );
 
     // Do not trust the request status / asmachta; the confirmation is derived from
     // Meshulam's own response (approveTransaction below + getPaymentProcessInfo).
     $this->confirmation_code = null;
 
-    switch( $info[ 'transactionTypeId' ] ) {
+    if ( !$genuine ) return( $this->verify( $params ) );
+
+    switch( $info[ 'transactionTypeId' ] ?? null ) {
       case 1:
         $password = $this->param( 'subscriptions' );
         break;
@@ -156,7 +158,7 @@ class Meshulam extends Engine {
     $response = $status[ 'data' ];
     $this->save([
       'transaction_id' => $this->transaction,
-      'payment_id' => $info[ 'customFields' ][ 'cField1' ],
+      'payment_id' => $params[ 'payment_id' ],
       'url' => $this->api[ 'approveTransaction' ],
       'status' => isset( $status[ 'status' ] ) && $status[ 'status' ] ? $status[ 'status' ] : $status[ 'err' ][ 'id' ],
       'description' => isset( $status[ 'err' ] ) && isset( $status[ 'err' ][ 'message' ] ) ? $status[ 'err' ][ 'message' ] : null,
@@ -165,22 +167,36 @@ class Meshulam extends Engine {
     ] );
     // Confirm the payment with Meshulam server-side (getPaymentProcessInfo) and take
     // the confirmation code from that response, never from the request.
-    $this->confirmation_code = $this->verify( [ 'transaction_id' => $this->transaction ] );
+    $this->confirmation_code = $this->verify( $params );
+    // Keep the card token only once the payment it came with is confirmed.
+    $token = null;
+    if ( $this->confirmation_code && isset( $info[ 'cardToken' ] ) && $info[ 'cardToken' ] ) {
+      $token = [
+          'token' => $info[ 'cardToken' ],
+          SimplePayment::CARD_OWNER => $info[ 'fullName' ],
+          SimplePayment::CARD_EXPIRY_YEAR => substr( $info[ 'cardExp' ], 2 ),
+          SimplePayment::CARD_EXPIRY_MONTH => substr( $info[ 'cardExp' ], 0, 2 ),
+          'card_type' => $info[ 'cardType' ],
+          'expiry' => $info[ 'cardExp' ],
+          'brand' => $info[ 'cardBrand' ],
+          'suffix' => $info[ 'cardSuffix' ],
+      ];
+    }
+    if ( $token ) $this->save( [ 'transaction_id' => $this->transaction, 'payment_id' => $params[ 'payment_id' ], 'url' => ':token', 'token' => $token ] );
     return( $this->confirmation_code );
   }
 
   public function post_process( $params ) {
-    $payment_id = $_REQUEST[ 'cField1' ];
     $this->transaction = $params[ 'transaction_id' ];
     $response = $_REQUEST;
     $this->save( [
       'url' => ':post_process',
       'status' => isset( $response[ 'response' ] ) && $response[ 'response' ] == 'success' ? true : false,
-      'description' => $response[ 'response' ],
+      'description' => $response[ 'response' ] ?? null,
       'request' => json_encode( $params ),
       'response' => json_encode( $response )
     ] );
-    $this->confirmation_code = $this->verify();
+    $this->confirmation_code = $this->verify( $params );
     return( $this->confirmation_code );
   }
 

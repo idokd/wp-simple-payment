@@ -53,12 +53,17 @@ class iCredit extends Engine {
     return($params['URL']);
   }
 
-  public function verify($id) {
-    $this->transaction = $id;
+  public function transaction_id($params) {
+    return(isset($params['Token']) && $params['Token'] ? $params['Token'] : false);
+  }
+
+  public function verify($transaction) {
+    $this->transaction = $transaction['transaction_id'];
+    if (!$this->transaction) return(false);
     $post = [];
     $post['GroupPrivateToken'] = $this->password;
     $post['SaleId'] = $this->transaction;
-    $post['TotalAmount'] = $response['Amount'];
+    $post['TotalAmount'] = $transaction['amount'];
 
     $response = $this->post($this->api['verify'], json_encode($post), [ 'Content-Type: application/json' ]);
     $response = json_decode($response, true);
@@ -71,16 +76,18 @@ class iCredit extends Engine {
       'response' => json_encode($response)
     ]);
     $code = isset($response['AuthNum']) ? $response['AuthNum'] : null;
-    if ($code) {
+    if ($code && isset($response['Status']) && $response['Status'] == 'VERIFIED') {
       $this->confirmation_code = $code;
       return( $code ); 
     } 
-    throw new Exception(isset($response['Status']) ? $response['Status'] : 'DID_NOT_VERIFY', $code);
+    throw new Exception(isset($response['Status']) ? $response['Status'] : 'DID_NOT_VERIFY', 500);
   }
 
   public function status($params) {
     parent::status($params);
-    $this->transaction = $params['Token'];
+    // Always the sale opened for this transaction, never the Token of the request
+    $this->transaction = $params['transaction_id'];
+    if (!$this->transaction) return(false);
     $this->save([
       'transaction_id' => $this->transaction,
       'url' => $_SERVER["REQUEST_URI"],
@@ -107,10 +114,12 @@ class iCredit extends Engine {
       throw new Exception(isset($response['Status']) ? $response['Status'] : 'UNKOWN_ERROR');
     }
 
+    if (isset($response['Amount']) && !self::matches($params, $response['Amount'])) throw new Exception('AMOUNT_MISMATCH', 500);
+
     $post = [];
     $post['GroupPrivateToken'] = $this->password;
     $post['SaleId'] = $this->transaction;
-    $post['TotalAmount'] = $response['Amount'];
+    $post['TotalAmount'] = $params['amount'];
 
     $response = $this->post($this->api['sale-details'], json_encode($post), [ 'Content-Type: application/json' ]);
     $response = json_decode($response, true);
@@ -127,7 +136,8 @@ class iCredit extends Engine {
       throw new Exception(isset($response['Status']) ? $response['Status'] : 'UNKOWN_ERROR');
     }
 
-    $this->confirmation_code = $response['AuthNum'];
+    $this->confirmation_code = $code = $response['AuthNum'] ?? null;
+    if (!$code) return(false);
 
     // if token found, fetch token info...
     if (isset($response['Token']) && $response['Token'] != '00000000-0000-0000-0000-000000000000') {
@@ -150,11 +160,12 @@ class iCredit extends Engine {
     //if ($params['Operation'] == 2 && isset($params['payments']) && $params['payments'] == "monthly") {
     //  if ($this->param('recurr_at') == 'status' && $this->param('reurring') == 'provider') $this->recur_by_provider($params);
     //}
-    return($response['AuthNum']);
+    return($code);
   }
 
   public function post_process($params) {
-    $this->transaction = $_REQUEST['Token'];
+    $this->transaction = $params['transaction_id'];
+    if (!$this->transaction) return(false);
     $response = $_REQUEST;
     $this->save([
       'transaction_id' => $this->transaction,
@@ -189,7 +200,8 @@ class iCredit extends Engine {
     //if ($params['Operation'] == 2 && isset($params['payments']) && $params['payments'] == "monthly") {
     //  if ($this->param('recurr_at') == 'post' && $this->param('reurring') == 'provider') return($this->recur_by_provider($params));
     //}
-    return($code);
+    // Completed by the status callback (IPN), which also provides the approval number.
+    return(false);
   }
 
   public function pre_process($params) {

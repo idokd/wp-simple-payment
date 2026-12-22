@@ -41,6 +41,7 @@ class Cardcom extends Engine {
   ];
 
   protected $terminal = 1000;
+  protected $indicator = []; // last indicator response of verify()
   protected $username = 'test2025';
   public $password = 'test5000$';
 
@@ -63,8 +64,14 @@ class Cardcom extends Engine {
     return( $params[ 'url' ] );
   }
 
+  public function transaction_id( $params ) {
+    return( isset( $params[ 'lowprofilecode' ] ) && $params[ 'lowprofilecode' ] ? $params[ 'lowprofilecode' ] : false );
+  }
+
   public function verify( $transaction ) {
     $this->transaction = $transaction[ 'transaction_id' ];
+    $this->confirmation_code = null;
+    if ( !$this->transaction ) return( false );
     $post = [];
     if ( !$this->sandbox ) {
       $post[ 'terminalnumber' ] = $this->param_part( $transaction );
@@ -80,6 +87,7 @@ class Cardcom extends Engine {
 
     $response = $this->post( $this->api[ 'indicator_request' ], $post );
     parse_str( $response, $response );
+    $this->indicator = $response;
 
     $token = null;
     if ( isset( $response[ 'Token' ] ) && $response[ 'Token' ] ) {
@@ -92,12 +100,11 @@ class Cardcom extends Engine {
           'expiry' => $response[ 'TokenExDate' ],
       ];
     }
-    $this->confirmation_code = isset( $response[ 'InternalDealNumber' ] ) ? $response[ 'InternalDealNumber' ] : null;
     $this->save( [
       'transaction_id' => $this->transaction,
       'url' => $this->api[ 'indicator_request' ],
       'status' => isset( $response[ 'OperationResponse' ] ) ? $response[ 'OperationResponse' ] : ( isset( $response[ 'DealResponse' ] ) ? $response[ 'DealResponse' ] : '' ),
-      'description' => isset( $response[ 'OperationResponseText' ] ) ? $response[ 'OperationResponseText' ] : $response[ 'Description' ],
+      'description' => isset( $response[ 'OperationResponseText' ] ) ? $response[ 'OperationResponseText' ] : ( $response[ 'Description' ] ?? null ),
       'request' => json_encode( $post ),
       'response' => json_encode( $response )
     ] );
@@ -106,39 +113,22 @@ class Cardcom extends Engine {
         'transaction_id' => $this->transaction,
         'url' => $this->api[ 'indicator_request' ],
         'status' => isset( $response[ 'OperationResponse' ] ) ? $response[ 'OperationResponse' ] : ( isset( $response[ 'DealResponse' ] ) ? $response[ 'DealResponse' ] : '' ),
-        'description' => isset( $response[ 'OperationResponseText' ] ) ? $response[ 'OperationResponseText' ] : $response[ 'Description' ],
+        'description' => isset( $response[ 'OperationResponseText' ] ) ? $response[ 'OperationResponseText' ] : ( $response[ 'Description' ] ?? null ),
         'request' => json_encode( $post ),
         'response' => json_encode( $response ),
         'token' => $token
       ] );
     }
-    $operation = isset( $response[ 'Operation' ] ) ? $response[ 'Operation' ] : null;
-    $code = isset( $response[ 'OperationResponse' ] ) ? $response[ 'OperationResponse' ] : 999;
-    switch( intval( $operation ) ) {
-      case 1:
-        $code = $response[ 'InternalDealNumber' ];
-        if ( isset( $response[ 'OperationResponse' ] ) && $response[ 'OperationResponse' ] == '0' && isset( $response[ 'DealResponse' ] ) && $response[ 'DealResponse' ] == '0' ) {
-          $this->confirmation_code = $code;
-        }
-        return( $this->confirmation_code ? true : false );
-        break;
-      case 2:
-        $code = $response[ 'TokenResponse' ];
-        if ( isset( $response[ 'OperationResponse' ] ) && $response[ 'OperationResponse' ] == '0' && isset( $response[ 'DealResponse' ] ) && $response[ 'DealResponse' ] == '0' && isset( $response[ 'TokenResponse' ] ) && $response[ 'TokenResponse' ] == '0' ) {
-          $this->confirmation_code = $code;
-        }
-        return( $this->confirmation_code ? true : false );
-        break;
-      case 3:
-        $code = $response[ 'SuspendedDealResponseCode' ];
-        if ( isset( $response[ 'OperationResponse' ] ) && $response[ 'OperationResponse' ] == '0' &&  isset( $response[ 'SuspendedDealResponseCode' ] ) && $response[ 'SuspendedDealResponseCode' ] == '0' ) {
-        }
-        return( $this->confirmation_code ? true : false  );
-        break;
-      case 4:
-        break;
-    }
-    throw new Exception( isset( $response[ 'OperationResponseText' ] ) ? $response[ 'OperationResponseText' ] : $response[ 'Description' ], $code );
+    if ( !isset( $response[ 'OperationResponse' ] ) || $response[ 'OperationResponse' ] !== '0' ) return( false );
+    // The deal was opened by us with this value, see pre_process
+    if ( !empty( $response[ 'ReturnValue' ] ) && !empty( $transaction[ 'payment_id' ] ) && $response[ 'ReturnValue' ] != $transaction[ 'payment_id' ] ) return( false );
+    $operation = intval( $response[ 'Operation' ] ?? 0 );
+    if ( $operation == 4 ) return( false ); // suspended deal, not charged
+    // OperationResponse already covers the deal; when its own code is returned ( Cardcom
+    // spells it both ways ) it has to agree.
+    $deal = $operation == 3 ? ( $response[ 'SuspendedDealResponseCode' ] ?? '0' ) : ( $response[ 'DealResponse' ] ?? $response[ 'DealRespone' ] ?? '0' );
+    if ( $deal === '0' && !empty( $response[ 'InternalDealNumber' ] ) ) $this->confirmation_code = $response[ 'InternalDealNumber' ];
+    return( $this->confirmation_code ? true : false );
   }
 
   public function feedback( $params ) {
@@ -157,53 +147,21 @@ class Cardcom extends Engine {
 
   public function status( $params ) {
     parent::status( $params );
-    $this->transaction = $params[ 'lowprofilecode' ];
+    $this->transaction = $params[ 'transaction_id' ];
     $this->save( [
       'transaction_id' => $this->transaction,
       'url' => $_SERVER[ 'REQUEST_URI' ],
-      'status' => isset( $params[ 'OperationResponse' ] ) ? $params[ 'OperationResponse' ] : $params[ 'DealResponse' ],
-      'description' => isset( $params[ 'OperationResponseText' ] ) ? $params[ 'OperationResponseText' ] : $params[ 'Description' ],
+      'status' => isset( $params[ 'OperationResponse' ] ) ? $params[ 'OperationResponse' ] : ( $params[ 'DealResponse' ] ?? null ),
+      'description' => isset( $params[ 'OperationResponseText' ] ) ? $params[ 'OperationResponseText' ] : ( $params[ 'Description' ] ?? null ),
       'request' => json_encode( $_REQUEST ),
       'response' => null
     ] );
-    $post = [];
-    if ( !$this->sandbox ) {
-      $post[ 'terminalnumber' ] = $this->param_part( $params );
-      $post[ 'username' ] = $this->param_part( $params, 'username' );
-    } else {
-      $post[ 'terminalnumber' ] = $this->terminal;
-      $post[ 'username' ] = $this->username;
-    }
-    $post[ 'lowprofilecode' ] = $params[ 'lowprofilecode' ];
-    $status = $this->post( $this->api[ 'indicator_request' ], $post);
-    parse_str( $status, $status );
-    //$this->transaction = $params[ 'lowprofilecode' ];
-
-    // TODO: fetch VISA, YEAR, MONTH, ID???
-    $token = null;
-    if ( isset( $status[ 'Token' ] ) && $status[ 'Token' ] ) {
-      $token = [
-          'token' => $status[ 'Token' ],
-          SimplePayment::CARD_OWNER => $status[ 'CardOwnerID' ],
-          SimplePayment::CARD_EXPIRY_YEAR => $status[ 'CardValidityYear' ],
-          SimplePayment::CARD_EXPIRY_MONTH => $status[ 'CardValidityMonth' ],
-        //  'card_type' => '',
-          'expiry' => $status[ 'TokenExDate' ],
-      ];
-    }
-    $response = $status;
-    $this->confirmation_code = isset( $response[ 'InternalDealNumber' ] ) ? $response[ 'InternalDealNumber' ] : null;
-    $this->save( [
-      'transaction_id' => $this->transaction,
-      'url' => $this->api[ 'indicator_request' ],
-      'status' => isset( $response[ 'OperationResponse' ] ) ? $response[ 'OperationResponse' ] : $response[ 'DealResponse' ],
-      'description' => isset( $response[ 'OperationResponseText' ] ) ? $response[ 'OperationResponseText' ] : $response[ 'Description' ],
-      'request' => json_encode( $post ),
-      'response' => json_encode( $response ),
-      'token' => $token
-    ] );
-    if ( !isset( $response[ 'OperationResponse' ]) || $response[ 'OperationResponse' ] != 0 ) {
-      throw new Exception( isset( $response[ 'OperationResponseText' ] ) ? $response[ 'OperationResponseText' ] : $response[ 'Description' ], isset( $response[ 'OperationResponse' ] ) ? $response[ 'OperationResponse' ] : $response[ 'DealResponse' ] );
+    // Same server-side lookup as the customer's return, for the deal stored with the transaction.
+    if ( !$this->verify( $params ) ) {
+      if ( !isset( $this->indicator[ 'OperationResponse' ] ) || $this->indicator[ 'OperationResponse' ] !== '0' ) {
+        throw new Exception( $this->indicator[ 'OperationResponseText' ] ?? $this->indicator[ 'Description' ] ?? 'DID_NOT_VERIFY', intval( $this->indicator[ 'OperationResponse' ] ?? 500 ) );
+      }
+      return( false );
     }
     $this->maybe_recur( $params );
     return( $this->confirmation_code );
@@ -215,12 +173,13 @@ class Cardcom extends Engine {
   // ponytail: status + return arriving concurrently could both get here; add a per-payment lock if that shows up.
   protected function maybe_recur( $params ) {
     if ( $this->param( 'reurring' ) != 'provider' ) return;
-    if ( !isset( $params[ 'Operation' ], $params[ 'payments' ] ) || $params[ 'Operation' ] != 2 || $params[ 'payments' ] != 'monthly' ) return;
+    if ( !isset( $this->indicator[ 'Operation' ], $params[ 'payments' ] ) || $this->indicator[ 'Operation' ] != 2 || $params[ 'payments' ] != 'monthly' ) return;
     $this->recur_by_provider( $params );
   }
 
   public function post_process($params) {
-    $this->transaction = isset( $_REQUEST[ 'lowprofilecode' ] ) ? sanitize_text_field( $_REQUEST[ 'lowprofilecode' ] ) : ( isset( $params[ 'transaction_id' ] ) ? $params[ 'transaction_id' ] : null );
+    // Always the deal opened for this transaction, never the lowprofilecode of the request
+    $this->transaction = isset( $params[ 'transaction_id' ] ) ? $params[ 'transaction_id' ] : null;
     $response = $_REQUEST;
     $this->save([
       'transaction_id' => $this->transaction,
@@ -236,7 +195,7 @@ class Cardcom extends Engine {
     // unset value passed). verify() throws / returns false unless Cardcom reports
     // the deal approved. Only then create the standing order.
     if ( !$this->transaction ) return( false );
-    if ( !$this->verify( array_merge( is_array( $params ) ? $params : [], [ 'transaction_id' => $this->transaction ] ) ) ) return( false );
+    if ( !$this->verify( $params ) ) return( false );
     $this->maybe_recur( $params );
     return( true );
   }
@@ -418,7 +377,7 @@ class Cardcom extends Engine {
 
     if ($this->param( 'recurring_terminal' ) ) $post[ 'RecurringPayments.ChargeInTerminal' ] = $this->param( 'recurring_terminal' );
     $post[ 'Operation' ] = $this->param( 'reurring_operation' );
-    $post[ 'LowProfileDealGuid' ] = isset($params[ 'lowprofilecode' ]) ? $params[ 'lowprofilecode' ] : $params[ 'transaction_id' ];
+    $post[ 'LowProfileDealGuid' ] = $params[ 'transaction_id' ];
     
     if ($this->param( 'department_id' ) ) $post[ 'RecurringPayments.DepartmentId' ] = $this->param( 'department_id' );
     //if (isset($params[ 'payment_id' ]) && $params[ 'payment_id' ]) $post[ 'Account.SiteUniqueId' ] = $params[ 'payment_id' ];

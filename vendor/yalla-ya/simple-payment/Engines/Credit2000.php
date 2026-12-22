@@ -39,6 +39,9 @@ class Credit2000 extends Engine {
   protected $username = 'TestDcs';
   public $password = 'Dcstest==';
 
+  // Set once process() charged the card in this very request ( direct cvv mode ).
+  protected $charged = false;
+
   public function __construct($params = null, $handler = null, $sandbox = true) {
     parent::__construct($params, $handler, $sandbox);
     $this->sandbox = $this->sandbox ? : !($this->param('vendor_name') && $this->param('password'));
@@ -59,19 +62,28 @@ class Credit2000 extends Engine {
         $response = $this->refund($params);
         break;
     }
+    $this->charged = true; // charge() throws unless approved
     return($response);
   }
 
   public function post_process($params) {
-    if (isset($_REQUEST['params']) && $_REQUEST['params']) {
-      $this->transaction = $_REQUEST['params'];
-      $token = $this->token();
-      return($token['returnCode'] == 0);
+    if ($this->charged) {
+      if (isset($params['confirmationNumber']) && $params['confirmationNumber']) $this->confirmation_code = $params['confirmationNumber'];
+      return(true);
     }
-    if (isset($params['confirmationNumber']) && $params['confirmationNumber']) $this->confirmation_code = $params['confirmationNumber'];
-    // Fail closed: without the gateway 'params' token we cannot verify the payment, so
-    // do not accept the callback as a completed payment.
-    return(false);
+    // Always the session opened for this transaction, never the 'params' of the request.
+    $this->transaction = isset($params['transaction_id']) ? $params['transaction_id'] : null;
+    // Fail closed: token() throws unless the gateway reports success, and without an
+    // approval number nothing was charged.
+    $token = $this->token();
+    if (!$token || !isset($token['approveNum']) || !is_scalar($token['approveNum']) || !trim($token['approveNum'], " 0")) return(false);
+    $this->confirmation_code = $token['approveNum'];
+    return(true);
+  }
+
+  // A missing or non numeric return code is not a success.
+  protected static function succeeded($response) {
+    return(isset($response['returnCode']) && is_numeric($response['returnCode']) && intval($response['returnCode']) === 0);
   }
 
   public function pre_process($params) {
@@ -140,7 +152,7 @@ class Credit2000 extends Engine {
     $post['customerId'] = ''; // ?
     $post['cardType'] = ''; // ?
     $response = $this->soap('getTokenAndApprove', $post);
-    if ($response['returnCode'] != 0) throw new Exception('TOKEN_NOT_FOUND_WITH_ENGINE', 500);
+    if (!self::succeeded($response)) throw new Exception('TOKEN_NOT_FOUND_WITH_ENGINE', 500);
     return($response);
   }
 
@@ -212,8 +224,8 @@ class Credit2000 extends Engine {
     $post['Fax'] = '';
 
     $response = $this->soap('CreditXMLPro', $post);
-    if ($response['returnCode'] != 0) {
-      throw new Exception(__('FAILED_CHARGE_WITH_ENGINE', 'simple-payment').': '.$response['CreditXMLProResult'], $response['returnCode']);
+    if (!self::succeeded($response)) {
+      throw new Exception(__('FAILED_CHARGE_WITH_ENGINE', 'simple-payment').': '.($response['CreditXMLProResult'] ?? ''), intval($response['returnCode'] ?? 500));
     }
     return($response);
   }
@@ -268,7 +280,7 @@ class Credit2000 extends Engine {
         case 'getTokenAndApprove':
             try {
                 $result = $soapclient->getTokenAndApprove($parameters);
-                $response = json_decode(json_encode($response), true);
+                $response = json_decode(json_encode($result), true);
                 $this->save([
                   'transaction_id' => $this->transaction,
                   'url' => $this->api['wsdl'],

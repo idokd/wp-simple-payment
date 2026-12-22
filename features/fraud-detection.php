@@ -662,11 +662,12 @@ add_action( 'sp_payment_error', function( $url, $request ) {
 	$request = is_array( $request ) ? $request : [];
 	// Our own refusal above also ends up here - it is not a failed attempt.
 	if ( isset( $request[ 'status' ] ) && intval( $request[ 'status' ] ) === 403 ) return;
-	// Redirect gateways return our id under their own field, not payment_id, but
-	// the callback has already resolved it onto the instance before firing this.
-	$payment_id = !empty( $request[ SimplePaymentPlugin::PAYMENT_ID ] ) ? $request[ SimplePaymentPlugin::PAYMENT_ID ] : SimplePaymentPlugin::instance()->payment_id;
+	// The error url is public: only count a transaction this request created, or holds the
+	// secret of. Otherwise anyone could get another customer blocked.
+	$payment_id = SimplePaymentPlugin::instance()->payment_id;
+	if ( !SimplePaymentPlugin::instance()->can_close( $payment_id ) ) return;
 	$params = sp_fraud_sp_transaction_values( $payment_id );
-	if ( $params === null ) $params = $request;
+	if ( $params === null ) return;
 	if ( sp_fraud_sp_is_woocommerce( $params ) ) return;
 	$values = sp_fraud_sp_values( $params );
 	if ( empty( $values[ 'email' ] ) && empty( $values[ 'phone' ] ) ) return;

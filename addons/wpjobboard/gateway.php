@@ -69,11 +69,19 @@ class Wpjb_Payment_SimplePayment extends Wpjb_Payment_Abstract {
     }
 
     public function processTransaction() {    
-        // $payment = $this->SPWP->fetch($_REQUEST['payment_id']);
-        // TODO: now assuming paid fully. maybe use _get['amount']
+        // Public endpoint: only a completed transaction made for this very payment, and
+        // worth what is due, may accept it.
+        $payment_id = isset($this->_get['payment_id']) ? absint($this->_get['payment_id']) : 0;
+        $payment = $payment_id ? $this->SPWP->fetch($payment_id) : null;
+        $due = (float) $this->_data->payment_sum - (float) $this->_data->payment_paid;
+        if (!$payment || $payment['status'] !== SimplePaymentPlugin::TRANSACTION_SUCCESS
+            || ($payment['source'] ?? '') !== 'wpjobboard' || absint($payment['source_id'] ?? 0) !== absint($this->_data->id)
+            || round($due - (float) $payment['amount'], 2) > 0.01
+            || (!empty($payment['currency']) && !empty($this->_data->payment_currency) && strcasecmp($payment['currency'], $this->_data->payment_currency) !== 0)
+        ) throw new Exception(__('Payment could not be verified', 'simple-payment'));
         return([
             'echo' => 1,
-            'redirect_after' => $this->_get['redirect_url'],
+            'redirect_after' => $this->_get['redirect_url'] ?? '',
             'external_id'   => $this->_get['payment_id'],
             'is_recurring'  => false, //$pricing->meta->is_recurring->value(),
             'paid'          => $this->_data->payment_sum

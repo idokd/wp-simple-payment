@@ -13,6 +13,7 @@ var sp_settings = <?php echo json_encode($SPWP->settings()); ?>;
   <input type="hidden" name="engine" value="<?php echo esc_attr( $engine ); ?>" />
 <?php if (isset($currency)) { ?><input type="hidden" name="currency" value="<?php echo esc_attr( $currency ); ?>" /><?php } ?>
 <?php if (isset($redirect_url)) { ?><input type="hidden" name="redirect_url" value="<?php echo esc_attr( $redirect_url ); ?>" /><?php } ?>
+<?php if (isset($redirect_sig)) { ?><input type="hidden" name="redirect_sig" value="<?php echo esc_attr( $redirect_sig ); ?>" /><?php } ?>
 <?php if ( isset( $_REQUEST[ 'message' ] ) && $message = $SPWP::get_message( $_REQUEST[ 'message' ] ) ) { ?><div class="alert alert-warning" role="alert"><?php echo esc_html( $message ); ?></div><?php } ?>
     <h4 class="mb-3"><?php _e('Payment', 'simple-payment'); ?></h4>
     <div class="d-block my-3">

@@ -94,11 +94,8 @@ class GFSimplePayment extends GFPaymentAddOn {
     function pre_init() {
 		parent::pre_init();
 		add_action( 'sp_payment_success', [ $this, 'payment_success' ] );
-		add_action( 'sp_payment_status', function( $params, $engine ) {
-			if ( $params[ 'source' ] == 'gravityforms' && $params[ 'confirmation_code' ] ) $this->payment_success( $this->SPWP->fetch( $params[ 'payment_id' ], $engine ) );
-		}, 50, 2 );
 		add_action( 'sp_payment_verify', function( $params, $engine ) {
-			if ( $params[ 'confirmation_code' ] ) $this->payment_success( $params );
+			if ( !empty( $params[ 'confirmation_code' ] ) && $params[ 'status' ] == SimplePaymentPlugin::TRANSACTION_SUCCESS ) $this->payment_success( $params );
 		}, 50, 2 );
 		//add_action( 'sp_payment_post_process', [ $this, 'payment_success' ] );
 		add_action( 'gform_enqueue_scripts', [ $this, 'load_scripts'], 10, 2 );
@@ -958,6 +955,13 @@ class GFSimplePayment extends GFPaymentAddOn {
 			return false;
 		}
 
+		// The entry a payment was made for is chosen by whoever started the payment, so make
+		// sure it is worth what the form asks for.
+		if ( is_wp_error( $entry ) || !$this->is_paid_in_full( $entry, $feed, $params ) ) {
+			$this->log_error( __METHOD__ . '(): Payment does not match the entry amount / currency. Aborting.' );
+			return false;
+		}
+
 		$action = [];
 		$action[ 'transaction_id' ]   = $params[ 'transaction_id' ];
 		$action[ 'amount' ]           = $params[ 'amount' ];
@@ -967,6 +971,15 @@ class GFSimplePayment extends GFPaymentAddOn {
 		if ( method_exists( $this, 'trigger_payment_delayed_feeds' ) ) {
 			$this->trigger_payment_delayed_feeds( $transaction_id, $feed, $entry, GFFormsModel::get_form_meta( $entry['form_id'] ) );
 		}
+	}
+
+	protected function is_paid_in_full( $entry, $feed, $params ) {
+		$order = $this->get_order_data( $feed, GFAPI::get_form( $entry[ 'form_id' ] ), $entry );
+		$epsilon = (float) apply_filters( 'sp_gf_amount_epsilon', 0.01, $entry, $params );
+		$valid = round( (float) $order[ 'payment_amount' ] - (float) $params[ 'amount' ], 2 ) <= $epsilon
+			&& ( empty( $entry[ 'currency' ] ) || empty( $params[ 'currency' ] ) || strcasecmp( $entry[ 'currency' ], $params[ 'currency' ] ) === 0 );
+		// For sites changing the amount in gform_simplepayment_args_before_payment.
+		return( (bool) apply_filters( 'sp_gf_payment_verified', $valid, $entry, $params ) );
 	}
 
 	public function supported_notification_events( $form ) {

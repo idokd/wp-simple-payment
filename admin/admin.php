@@ -92,11 +92,11 @@ class SimplePaymentAdmin {
 
 	function notices() {
 		if ( get_transient( 'sp_message' ) ) {
-			echo '<div class="notice notice-success"><p>' . get_transient( 'sp_message' ) . '</p></div>';
+			echo '<div class="notice notice-success"><p>' . wp_kses( get_transient( 'sp_message' ), [ 'br' => [] ] ) . '</p></div>';
 			delete_transient( 'sp_message' );
 		}
 		if ( get_transient( 'sp_license_issue' ) ) {
-			echo '<div class="notice notice-error"><p>' . get_transient( 'sp_license_issue' ) . '</p></div>';
+			echo '<div class="notice notice-error"><p>' . esc_html( get_transient( 'sp_license_issue' ) ) . '</p></div>';
 		}
 		if( get_transient( 'sp_updated' ) ) {
 			echo '<div class="notice notice-success"><p>' . __( 'Thanks for updating Simple Payment, you can checkout for new features and updates <a href="https://simple-payment.yalla-ya.com" target="_blank">here</a>.', 'simple-payment' ) . '</p></div>';

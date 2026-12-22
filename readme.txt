@@ -4,7 +4,7 @@ Donate link: https://simple-payment.yalla-ya.com/get
 Tags: credit card, simple payment, donation, membership, checkout, payment request, payment gateway, sales, woocommerce, store, ecommerce, e-commerce, commerce, gutenberg, elementor, cardcom, icount, icredit, payme, isracard, paypal, installments, subscriptions, tokenization, iframe, modal, gravityforms
 Requires at least: 4.6
 Tested up to: 7.0.1
-Stable tag: 2.5.23
+Stable tag: 2.5.25
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -122,6 +122,13 @@ Also you can contact me on my personal page [Ido Kobelkowsky](https://wordpress.
 I hope it is useful for you and look forward to reading your reviews! 😉 Thanks!
 
 == Changelog ==
+
+= 2.5.25 =
+* Security: cancel, error, status and success callbacks are now bound to the transaction they belong to, and a transaction that was already resolved can no longer be changed by them. Updating is recommended for all sites.
+* Security: payment verification was tightened for PayPal, Credit2000, PayMe, Cardcom, YaadPay, Meshulam, iCount, iCredit, CreditGuard and the WooCommerce engine, as well as for the WooCommerce and Gravity Forms integrations.
+* Security: hardened redirects and the output of the admin screens.
+* Changed: customers are only redirected to this site, the configured Redirect URL, urls set in your shortcodes, blocks and integrations, and the domains listed in "Safe Redirect Domains". If you override the form templates in your theme and redirect to another domain, add that domain to the list.
+* Fixed (PayPal): a payment approved by the customer through the PayPal API is now executed upon return.
 
 = 2.5.23 =
 * Fixed (Cardcom): monthly (recurring / standing order) payments no longer skip creating the Cardcom standing order. Since 2.5.6 the plugin stops processing a payment once Cardcom's status callback has marked it successful, so with "Process Recurring Upon" set to Post Process the standing order was never created. It is now created by whichever path (status callback or customer return) completes the payment first, so the setting no longer affects whether it is created.

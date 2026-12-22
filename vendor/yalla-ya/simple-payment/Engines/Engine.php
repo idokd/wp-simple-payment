@@ -32,6 +32,11 @@ abstract class Engine {
     $this->password = $this->sandbox ? $this->password : $this->param( 'password' );
   }
 
+  // Some engines fall back to the gateway's public test account when not configured.
+  public function is_sandbox() {
+    return( (bool) $this->sandbox );
+  }
+
   protected function param( $key ) {
     if ( isset( self::$params[ $key ] ) ) return( self::$params[ $key ] );
     return( SimplePayment\SimplePayment::param( $key ) );
@@ -43,6 +48,12 @@ abstract class Engine {
 
   public function payment_id( $params ) {
     return( isset( $params[ 'payment_id' ] ) && $params[ 'payment_id' ] ? $params[ 'payment_id' ] : false );
+  }
+
+  // The gateway's reference in a callback request, used to find the stored transaction when
+  // the callback does not carry our payment id.
+  public function transaction_id( $params ) {
+    return( isset( $params[ 'transaction_id' ] ) && $params[ 'transaction_id' ] ? $params[ 'transaction_id' ] : false );
   }
 
   public function process( $params ) {
@@ -145,7 +156,12 @@ abstract class Engine {
       ];
       if ( strpos( $url, 'transaction_id' ) === false ) $qry[ 'transaction_id' ] = $this->transaction;
       if ( isset( $params[ 'payments' ] ) && strpos( $url, 'payments' ) === false ) $qry[ 'payments' ] = $params[ 'payments' ];
-      if ( isset( $params[ 'payment_id' ] ) && strpos( $url, 'payment_id' ) === false ) $qry[ 'payment_id'] = $params[ 'payment_id' ];
+      if ( isset( $params[ 'payment_id' ] ) ) {
+        // Appended even if the callback page url already holds one: the last one counts
+        $qry[ 'payment_id' ] = $params[ 'payment_id' ];
+        // Lets the handler tell a genuine callback of this transaction from a guessed id
+        if ( $params[ 'payment_id' ] && method_exists( $this->handler, 'callback_token' ) ) $qry[ '_spt' ] = $this->handler->callback_token( $params[ 'payment_id' ] );
+      }
       if ( isset( $params[ 'target' ] ) && strpos( $url, 'target' ) === false ) $qry[ 'target' ] = $params[ 'target' ];
       if ( isset( $params[ 'redirect_url' ] ) && strpos( $url, 'redirect_url' ) === false ) $qry[ 'redirect_url' ] = $params[ 'redirect_url' ];
       return( $url . ( strpos( $url, '?' ) ? '&' : '?' ) . ( $qry ? '&' . http_build_query( $qry ) : '' ) );
@@ -169,6 +185,14 @@ abstract class Engine {
       }
       curl_close( $curl );
       return( $response );
+    }
+
+    // Does the gateway report exactly the amount (and currency) stored for the transaction?
+    // Skips a value the gateway did not return; callers require it where it is documented.
+    protected static function matches( $transaction, $amount, $currency = null ) {
+      if ( $amount !== null && round( abs( (float) $amount - (float) ( $transaction[ 'amount' ] ?? 0 ) ), 2 ) > 0.01 ) return( false );
+      if ( $currency && !empty( $transaction[ 'currency' ] ) && strcasecmp( (string) $currency, (string) $transaction[ 'currency' ] ) !== 0 ) return( false );
+      return( true );
     }
 
     public static function century() {

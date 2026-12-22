@@ -89,6 +89,7 @@ function sp_wc_validate_order_payment( $order, $payment ) {
         $epsilon = (float) apply_filters( 'sp_wc_amount_epsilon', 0.01, $order, $payment );
         if ( abs( (float) $payment[ 'amount' ] - (float) $order->get_total() ) > $epsilon ) $valid = false;
     }
+    if ( $valid && !empty( $payment[ 'currency' ] ) && strcasecmp( $payment[ 'currency' ], $order->get_currency() ) !== 0 ) $valid = false;
     return( (bool) apply_filters( 'sp_wc_validate_order_payment', $valid, $order, $payment ) );
 }
 
@@ -96,11 +97,13 @@ add_action( 'plugins_loaded', 'sp_wc_gateway_init', 11 );
 
 function sp_wc_maybe_failed_order( ) {
 	global $SPWP;
-    if ( $payment_id = ( isset( $_REQUEST[ SimplePaymentPlugin::PAYMENT_ID ] ) ? $_REQUEST[ SimplePaymentPlugin::PAYMENT_ID ] : null ) ) {
-        if ( $url = $_REQUEST[ 'redirect_url' ] ) {
-            parse_str( parse_url( $url, PHP_URL_QUERY ), $params );
+    if ( $payment_id = ( isset( $_REQUEST[ SimplePaymentPlugin::PAYMENT_ID ] ) ? absint( $_REQUEST[ SimplePaymentPlugin::PAYMENT_ID ] ) : null ) ) {
+        if ( $url = isset( $_REQUEST[ 'redirect_url' ] ) && is_string( $_REQUEST[ 'redirect_url' ] ) ? esc_url_raw( wp_unslash( $_REQUEST[ 'redirect_url' ] ) ) : '' ) {
+            parse_str( (string) parse_url( $url, PHP_URL_QUERY ), $params );
             if ( !isset( $params[ 'order-pay' ] ) || !$params[ 'order-pay' ] ) return;
-            $order = wc_get_order( $params[ 'order-pay' ] );
+            $order = wc_get_order( absint( $params[ 'order-pay' ] ) );
+            // Public endpoint: only for whoever holds the order key.
+            if ( !$order || !isset( $params[ 'key' ] ) || !is_string( $params[ 'key' ] ) || !hash_equals( (string) $order->get_order_key(), $params[ 'key' ] ) ) return;
             SimplePaymentPlugin::instance();
             // TODO: should validate the payment id status instead of the url param
             $ops = $_REQUEST[ $SPWP::SPOP ] ?? ( $_REQUEST[ $SPWP::SPOP ] ?? false );
@@ -115,7 +118,7 @@ function sp_wc_maybe_failed_order( ) {
                 die;
             }
             // TODO: consider using SimplePaymentPlugin::redirect()
-            wp_redirect( $url );
+            wp_safe_redirect( $url );
             die;
         } // 
     }
@@ -221,9 +224,9 @@ function sp_wc_gateway_init() {
             }
 
             add_action( 'sp_payment_status', function( $params ) {
-                $params = SimplePaymentPlugin::instance()->fetch( $params[ 'payment_id' ] );
-                if ( $params[ 'source' ] == 'woocommerce' && $params[ 'confirmation_code' ] && $url = $_REQUEST[ 'redirect_url' ] ) {
-                    $this->gateway_response( $params[ 'source_id' ], false );
+                $params = !empty( $params[ 'payment_id' ] ) ? SimplePaymentPlugin::instance()->fetch( $params[ 'payment_id' ] ) : null;
+                if ( $params && ( $params[ 'source' ] ?? '' ) == 'woocommerce' && !empty( $params[ 'source_id' ] ) && $params[ 'confirmation_code' ] ) {
+                    $this->gateway_response( absint( $params[ 'source_id' ] ), false, $params[ 'id' ] );
                 }
             } );
 
@@ -417,46 +420,56 @@ function sp_wc_gateway_init() {
             print $this->SPWP->checkout( $params);
         }
 
-        public function gateway_response( $order_id = null, $redirect = true ) {
+        public function gateway_response( $order_id = null, $redirect = true, $payment_id = null ) {
             // When invoked without an order id we are on the public API endpoint
             // (?wc-api=wc_simplepayment_gateway); require a valid order key.
-            if ( !$order_id ) {
-				$verify_key = true;
+            $verify_key = !$order_id;
+            if ( $verify_key ) {
 				$order_id = isset( $_REQUEST[ 'order-pay' ] ) ? absint( $_REQUEST[ 'order-pay' ] ) : 0;
 			}
             if ( !$order_id ) return;
             if ( !$order = wc_get_order( $order_id ) ) return;
 
             if ( $verify_key ) {
-                $key = isset( $_REQUEST[ 'key' ] ) ? wc_clean( wp_unslash( $_REQUEST[ 'key' ] ) ) : '';
+                $key = isset( $_REQUEST[ 'key' ] ) && is_string( $_REQUEST[ 'key' ] ) ? wc_clean( wp_unslash( $_REQUEST[ 'key' ] ) ) : '';
                 if ( !$key || !hash_equals( (string) $order->get_order_key(), $key ) ) {
                     status_header( 403 );
                     return;
                 }
             }
 
-            $payment_id = $_REQUEST[ SimplePaymentPlugin::PAYMENT_ID ] ?? false; // get payment id
-            if ( !$payment_id ) {
+            if ( $order->get_payment_method() !== $this->id ) return;
+
+            $payment = null;
+            // Nothing to complete on an order that is already paid (or refunded), only
+            // send the customer on. The statuses are those WooCommerce itself completes from.
+            $payable = $order->has_status( apply_filters( 'woocommerce_valid_order_statuses_for_payment_complete', [ 'on-hold', 'pending', 'failed', 'cancelled' ], $order ) );
+            $valid = false;
+            if ( $payable ) {
                 $last_payment = get_transient( 'sp-payment-last' );
-                $payment_id = $last_payment[ SimplePaymentPlugin::PAYMENT_ID ] ?? false;
+                $candidates = $payment_id ? [ $payment_id ] : [
+                    wp_unslash( $_REQUEST[ SimplePaymentPlugin::PAYMENT_ID ] ?? 0 ),
+                    $last_payment[ SimplePaymentPlugin::PAYMENT_ID ] ?? 0,
+                    $order->get_meta( '_sp_transaction_id' ),
+                ];
+                foreach ( array_unique( array_filter( array_map( 'absint', $candidates ) ) ) as $payment_id ) {
+                    $payment = SimplePaymentPlugin::instance()->fetch( $payment_id );
+                    // The transaction must genuinely belong to and pay for this order.
+                    if ( $valid = sp_wc_validate_order_payment( $order, $payment ) ) break;
+                }
+                $payment_id = absint( $payment_id );
             }
 
-            $payment = $payment_id ? SimplePaymentPlugin::instance()->fetch( $payment_id ) : null;
-            // The transaction must genuinely belong to and pay for this order.
-            $valid = sp_wc_validate_order_payment( $order, $payment );
-
-            if ( !empty( $payment_id ) && $valid && $order->get_customer_id() ) {
+            if ( $valid && $order->get_customer_id() ) {
 				sp_wc_save_token( $payment_id, null, null, $order->get_customer_id() );
             }
 
-            $order->update_meta_data( '_sp_transaction_id', $payment_id );
-
             if ( $valid ) {
+                $order->update_meta_data( '_sp_transaction_id', $payment_id );
                 $order->update_meta_data( '_sp_confirmation_code', $payment[ 'confirmation_code' ] );
                 $order->update_meta_data( '_sp_transaction_code', $payment[ 'transaction_id' ] );
                 $order->payment_complete( $payment_id );
-            } else {
-                $order->save();
+            } else if ( $payable ) {
                 $order->add_order_note( sprintf( __( 'Simple Payment: could not validate payment for transaction %s; order not completed.', 'simple-payment' ), $payment_id ) );
             }
             if ( !$redirect ) {
@@ -470,26 +483,27 @@ function sp_wc_gateway_init() {
             }
             
             // TODO: consider using SPWP::redirect()
-            $target = isset( $_REQUEST[ 'target' ] ) ? $_REQUEST[ 'target' ] : '';
+            $target = isset( $_REQUEST[ 'target' ] ) && is_string( $_REQUEST[ 'target' ] ) ? $_REQUEST[ 'target' ] : '';
             $targets = explode( ':', $target );
             $target = sanitize_text_field( $targets[ 0 ] );
             $url = $this->get_return_url( $order );
+            $js = SimplePaymentPlugin::js_string( $url );
             switch ( $target ) {
                 case '_top':
-                  echo '<html><head><script type="text/javascript"> top.location.replace("' . $url . '"); </script></head><body></body</html>'; 
+                  echo '<html><head><script type="text/javascript"> top.location.replace(' . $js . '); </script></head><body></body</html>'; 
                   break;
                 case '_parent':
-                  echo '<html><head><script type="text/javascript"> parent.location.replace("' . $url . '"); </script></head><body></body</html>'; 
+                  echo '<html><head><script type="text/javascript"> parent.location.replace(' . $js . '); </script></head><body></body</html>'; 
                   break;
                 case 'javascript':
-                  echo '<html><head><script type="text/javascript"> ' . apply_filters( 'sp_javascript_redirect', null, $targets[ 1 ], $order, $payment ) . ' </script></head><body></body</html>'; 
+                  echo '<html><head><script type="text/javascript"> ' . apply_filters( 'sp_javascript_redirect', null, SimplePaymentPlugin::js_name( $targets[ 1 ] ?? '' ), $order, $payment ) . ' </script></head><body></body</html>'; 
                   break;
                 case '_blank':
                   break;
                 case '_self':
                 default:
                     if ( true || headers_sent() )  // It cannot use redirect when it is IFRAME as it seems since it loses cookies
-                        echo '<html><head><script type="text/javascript"> location.replace("' . $url . '"); </script></head><body></body</html>'; 
+                        echo '<html><head><script type="text/javascript"> location.replace(' . $js . '); </script></head><body></body</html>'; 
                     else wp_redirect( $url, 303 );
             }
             die();
@@ -793,6 +807,8 @@ function sp_wc_gateway_init() {
                 $url = $external = $this->SPWP->payment( $params, $engine );
                 if ( !is_bool( $url ) ) {
                     $order->update_meta_data( 'sp_provider_url', $url );
+                    // Lets the customer's return find its payment, see gateway_response()
+                    $order->update_meta_data( '_sp_transaction_id', $this->SPWP->payment_id );
                     $order->save();
                  }
 
@@ -819,10 +835,10 @@ function sp_wc_gateway_init() {
             } catch ( Exception $e ) {
                 $this->SPWP->error( $params, $e->getCode(), $e->getMessage() );
                 $transaction_link = '<a href="' . esc_url( sprintf( $this->view_transaction_url, $this->SPWP->payment_id ) ) . '" target="_blank">' . esc_html( $this->SPWP->payment_id ) . '</a>';
-                $order->add_order_note( sprintf( __( 'Payment error [ SP ID: %s ]: %s', 'simple-payment' ), $transaction_link, __( $e->getMessage(), 'simple-payment' ) ) );
+                $order->add_order_note( sprintf( __( 'Payment error [ SP ID: %s ]: %s', 'simple-payment' ), $transaction_link, esc_html( __( $e->getMessage(), 'simple-payment' ) ) ) );
                 return( [
                     'result' => 'failure',
-                    'messages' => '<div>' . $e->getMessage() . '</div>'
+                    'messages' => '<div>' . esc_html( $e->getMessage() ) . '</div>'
                 ] );
             }
             /*try {

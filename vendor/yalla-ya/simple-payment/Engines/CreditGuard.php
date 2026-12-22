@@ -115,8 +115,14 @@ class CreditGuard extends Engine {
     return( $data );
   }
 
+  public function transaction_id( $params ) {
+    foreach ( [ 'mpiTransactionId', 'txId', 'tranId' ] as $key ) if ( isset( $params[ $key ] ) && $params[ $key ] ) return( $params[ $key ] );
+    return( false );
+  }
+
   public function verify( $transaction = null ) {
     $mode = $this->param( 'mode' );
+    $record = $transaction;
     if ( $transaction ) {
       $this->transaction = $transaction[ 'transaction_id' ];
       $mode = isset( $transaction[ 'card_number' ] ) && $transaction[ 'card_number' ] ? 'direct' : $this->param( 'mode' );
@@ -149,6 +155,11 @@ class CreditGuard extends Engine {
     ] );
     if ( !$transaction || !$status ) 
       throw new Exception( $message ? $message  : 'DID_NOT_VERIFY', $status );
+    // Amounts are reported in cents: 'amount' for a payment page, 'total' for a direct deal
+    if ( !empty( $record[ 'amount' ] ) && (float) $record[ 'amount' ] ) {
+      $amount = $transaction[ $mode == 'redirect' ? 'amount' : 'total' ] ?? null;
+      if ( !is_numeric( $amount ) || !self::matches( $record, $amount / 100, $transaction[ 'currency' ] ?? null ) ) return( false );
+    }
     $code = isset( $transaction[ 'authNumber' ] ) ? $transaction[ 'authNumber' ] : null;
     if ( $code ) {
       $this->confirmation_code = $code;
@@ -159,7 +170,7 @@ class CreditGuard extends Engine {
 
   public function status( $params ) {
     parent::status( $params );
-    $this->transaction = $params[ 'mpiTransactionId' ];
+    $this->transaction = $params[ 'transaction_id' ];
     // cgGatewayResponseXML, amount, merchantUniqueOrderId, currency, languageCode, cgGatewayResponseCode, cgGatewayResponseText
     // personalId, cardExpiration, authNumber, creditCardToken, errorCode, errorText, cardExpiration
     $this->save([
@@ -170,7 +181,7 @@ class CreditGuard extends Engine {
       'request' => json_encode( $_REQUEST ),
       'response' => null
     ] );
-    $this->confirmation_code = $this->verify();
+    $this->confirmation_code = $this->verify( $params );
     // TODO: should we use tokens here too?
     
     // TODO: do we enable recurring here?
@@ -184,14 +195,14 @@ class CreditGuard extends Engine {
     $response = $_REQUEST;
     if ( $this->param( 'mode' ) == 'redirect' ) {
       $status = !isset( $params[ 'ErrorCode' ] ) || intval( $params[ 'ErrorCode' ] ) == 0;
-      $this->transaction = $params[ 'txId' ];
+      $this->transaction = $params[ 'transaction_id' ];
       $token = ( isset( $params[ 'cardToken' ] ) && $params[ 'cardToken' ] ) ? $params[ 'cardToken' ] : null;
       $owner_id = ( isset( $params[ 'personalId' ] ) && $params[ 'personalId' ] ) ? $params[ 'personalId' ] : null;
       $uniqueId = ( isset( $params[ 'uniqueID' ] ) && $params[ 'uniqueID' ] ) ? $params[ 'uniqueID' ] : null;
       $signature = hash( 'sha256', 
         $this->password . $this->transaction . ( $params[ 'ErrorCode' ] ? : '000' ) . $token . $params[ 'cardExp' ] . $owner_id . $uniqueId
       );
-      $status = $status && $signature == $params[ 'responseMac' ];
+      $status = $status && $this->transaction && isset( $params[ 'responseMac' ] ) && is_string( $params[ 'responseMac' ] ) && hash_equals( $signature, $params[ 'responseMac' ] );
       $this->save( [
         'transaction_id' => $this->transaction,
         'url' => ':signature_process',
@@ -201,20 +212,22 @@ class CreditGuard extends Engine {
         'response' => json_encode( $response )
       ] );
       if ( $status ) {
-        $status = $this->verify();
+        $status = $this->verify( $params );
       }
       $expiration = $params[ 'cardExp' ];
     } else {
       // Direct mode: confirm server-side (inquireTransactions via verify()) rather
       // than trusting the request status / authNumber.
-      if ( isset( $params[ 'tranId' ] ) && $params[ 'tranId' ] ) $this->transaction = $params[ 'tranId' ];
-      $status = (bool) $this->verify();
+      // A callback carries the stored transaction_id; right after process() we only hold
+      // the gateway's own response.
+      if ( array_key_exists( 'transaction_id', $params ) ) $status = $params[ 'transaction_id' ] && $this->verify( $params );
+      else {
+        if ( isset( $params[ 'tranId' ] ) && $params[ 'tranId' ] ) $this->transaction = $params[ 'tranId' ];
+        $status = (bool) $this->verify();
+      }
       $token = isset( $params[ 'cardId' ] ) ? $params[ 'cardId' ] : null;
       $expiration = isset( $params[ 'cardExpiration' ] ) ? $params[ 'cardExpiration' ] : null;
     }
-    // Prefer the confirmation code verify() obtained from CreditGuard; fall back to
-    // the response value only if the server lookup did not provide one.
-    if ( empty( $this->confirmation_code ) ) $this->confirmation_code = isset( $params[ 'authNumber' ] ) ? $params[ 'authNumber' ] : null;
     $args = [
       'transaction_id' => $this->transaction,
       'url' => 'post_process',

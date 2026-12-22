@@ -94,15 +94,20 @@ class YaadPay extends Engine {
     if ( !empty( $data[ 'transaction_id' ] ) ) $this->transaction = $data[ 'transaction_id' ];
     $payment_id = !empty( $data[ 'payment_id' ] ) ? $data[ 'payment_id' ] : ( isset( $data[ self::PAYMENT_ID ] ) ? $data[ self::PAYMENT_ID ] : null );
 
-    // Keep only the gateway-returned fields; drop our own bookkeeping and any
-    // credential keys so post() supplies the verification credentials.
-    $params = $data;
+    // Keep only the gateway-returned fields, as they were returned; drop our own
+    // bookkeeping and any credential keys so post() supplies the verification credentials.
+    $params = array_intersect_key( $_REQUEST, $data );
     foreach ( [ 'transaction_id', 'payment_id', 'confirmation_code', 'status', 'description',
       'request', 'response', 'token', 'amount', 'engine', 'source', 'source_id', 'id',
-      'retries', 'created', 'updated', 'Masof', 'PassP', 'KEY', 'action', 'What' ] as $k ) unset( $params[ $k ] );
+      'op', '_spt', 'target', 'redirect_url', 'redirect_sig', 'retries', 'created', 'updated', 'Masof', 'PassP', 'KEY', 'action', 'What' ] as $k ) unset( $params[ $k ] );
 
     // A signature is required to validate anything.
     if ( empty( $params[ 'signature' ] ) ) return( false );
+
+    // The signature only proves that a deal is genuine, not that it is the deal of this
+    // transaction: another approved (or cheaper) one must not complete it.
+    // Coin is not compared, as pre_process() does not send a currency to YaadPay.
+    if ( !isset( $params[ self::PAYMENT_ID ], $params[ 'Amount' ] ) || !$payment_id || (string) $params[ self::PAYMENT_ID ] !== (string) $payment_id || !self::matches( $data, $params[ 'Amount' ] ) ) return( false );
 
     $params[ 'action' ] = 'APISign';
     $params[ 'What' ] = 'VERIFY';
@@ -205,12 +210,12 @@ class YaadPay extends Engine {
   }
 
   public function post_process( $params ) {
-    $payment_id = $params[ self::PAYMENT_ID ];
+    $payment_id = $params[ 'payment_id' ];
     $this->save( [
       'url' => ':post_process',
       'payment_id' => $payment_id,
       'status' => isset( $params[ 'CCode' ] ) && intval( $params[ 'CCode' ] ) ? intval( $params[ 'CCode' ] ) : false,
-      'description' => isset( $params[ 'errMsg' ] ) ? $params[ 'errMsg' ] : ( intval( $params[ 'CCode' ] ) ? self::MESSAGES[ $params[ 'CCode' ] ] : null ),
+      'description' => isset( $params[ 'errMsg' ] ) ? $params[ 'errMsg' ] : ( isset( $params[ 'CCode' ], self::MESSAGES[ $params[ 'CCode' ] ] ) ? self::MESSAGES[ $params[ 'CCode' ] ] : null ),
       'request' => json_encode( $params ),
       'response' => json_encode( $params )
     ] );

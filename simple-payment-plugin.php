@@ -3,7 +3,7 @@
  * Plugin Name: Simple Payment
  * Plugin URI: https://simple-payment.yalla-ya.com
  * Description: Simple Payment enables integration with multiple payment gateways, and customize multiple payment forms.
- * Version: 2.5.23
+ * Version: 2.5.25
  * Author: Ido Kobelkowsky / yalla ya!
  * Author URI: https://github.com/idokd
  * License: GPLv2
@@ -44,6 +44,8 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 	const OP = 'op';
 	const SPOP = '_spop';
 	const PAYMENT_ID = 'payment_id';
+	const CALLBACK_TOKEN = '_spt';
+	const OPEN_STATUSES = [ self::TRANSACTION_NEW, self::TRANSACTION_PENDING ];
 	const TYPE_FORM = 'form'; const TYPE_BUTTON = 'button'; const TYPE_TEMPLATE = 'template'; const TYPE_HIDDEN = 'hidden';
 
 	const OPERATION_CSS = 'css';
@@ -59,7 +61,7 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 	
 	public static $engines = [ 'PayPal', 'Cardcom', 'iCount', 'PayMe', 'iCredit', 'CreditGuard', 'Meshulam', 'YaadPay', 'Credit2000', 'WooCommerce', 'Custom', 'Test' ];
 
-	public static $fields = [ 'payment_id', 'transaction_id', 'token', 'target', 'type', 'callback', 'display', 'concept', 'redirect_url', 'source', 'source_id', self::ENGINE, self::AMOUNT, self::PRODUCT, self::PRODUCT_CODE, self::PRODUCTS, self::METHOD, self::FULL_NAME, self::FIRST_NAME, self::LAST_NAME, self::PHONE, self::MOBILE, self::ADDRESS, self::ADDRESS2, self::EMAIL, self::COUNTRY, self::STATE, self::ZIPCODE, self::PAYMENTS, self::INSTALLMENTS, self::CARD_CVV, self::CARD_EXPIRY_MONTH, self::CARD_EXPIRY_YEAR, self::CARD_NUMBER, self::CURRENCY, self::COMMENT, self::CITY, self::COMPANY, self::TAX_ID, self::CARD_OWNER, self::CARD_OWNER_ID, self::LANGUAGE ];
+	public static $fields = [ 'payment_id', 'transaction_id', 'token', 'target', 'type', 'callback', 'display', 'concept', 'redirect_url', 'redirect_sig', 'source', 'source_id', self::ENGINE, self::AMOUNT, self::PRODUCT, self::PRODUCT_CODE, self::PRODUCTS, self::METHOD, self::FULL_NAME, self::FIRST_NAME, self::LAST_NAME, self::PHONE, self::MOBILE, self::ADDRESS, self::ADDRESS2, self::EMAIL, self::COUNTRY, self::STATE, self::ZIPCODE, self::PAYMENTS, self::INSTALLMENTS, self::CARD_CVV, self::CARD_EXPIRY_MONTH, self::CARD_EXPIRY_YEAR, self::CARD_NUMBER, self::CURRENCY, self::COMMENT, self::CITY, self::COMPANY, self::TAX_ID, self::CARD_OWNER, self::CARD_OWNER_ID, self::LANGUAGE ];
 
 	public static $max_retries = 5;
 
@@ -67,6 +69,9 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 
 	protected $payment_page = null;
 	protected $secrets = [];
+	protected $registered = []; // transactions created by this very request
+	protected $completed = null; // transaction verified and completed by this very request
+	protected static $trusted_hosts = [];
 
 	protected $defaults = [
 		'form_type' => 'legacy',
@@ -111,6 +116,12 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		if ( file_exists( SPWP_PLUGIN_DIR . '/engines/' . $filename . '.php' ) )
 			require_once( SPWP_PLUGIN_DIR . '/engines/' . $filename . '.php' );
 		parent::setEngine( $engine );
+		// Same for an engine that is not configured and falls back to the gateway's public test
+		// account: the visitor picks the engine, and a test payment must not pay a live order.
+		if ( $this->param( 'mode' ) == 'live' && $this->engine->is_sandbox() && strcasecmp( $engine, (string) $this->param( 'engine' ) ) !== 0 ) {
+			$this->engine = null;
+			throw new Exception( 'ENGINE_NOT_ALLOWED', 403 );
+		}
 		$callback = $this->callback_url();
 		if ( $this->engine ) $this->engine->setCallback( strpos( $callback, '://' ) ? $callback : site_url( $callback ) );
 	}
@@ -219,11 +230,57 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 	
 	function allowed_hosts( $hosts ) {
 		$domains = self::param( 'safe_redirect_domains' );
-		if ( $domains ) $hosts = array_merge( $hosts, explode( ',', $domains ) );
+		if ( $domains ) $hosts = array_merge( $hosts, array_filter( array_map( 'trim', explode( ',', $domains ) ) ) );
 		if ( $this->engine && isset( $this->engine::$domains ) && is_array( $this->engine::$domains ) ) {
 			$hosts = array_merge( $hosts, $this->engine::$domains );
 		}
 		return( $hosts );
+	}
+
+	// Hosts Simple Payment itself may redirect to: this site, the redirect urls set by
+	// the site owner, and the payment page a gateway returned during this request.
+	public function redirect_hosts( $hosts ) {
+		foreach ( [ home_url(), site_url(), $this->callback, self::param( 'callback_url' ), self::param( 'redirect_url' ) ] as $url ) {
+			$host = $url ? wp_parse_url( $url, PHP_URL_HOST ) : null;
+			if ( $host ) $hosts[] = $host;
+		}
+		return( array_merge( $this->allowed_hosts( $hosts ), self::$trusted_hosts ) );
+	}
+
+	protected static function trust_redirect( $url ) {
+		$host = is_string( $url ) ? wp_parse_url( $url, PHP_URL_HOST ) : null;
+		if ( $host ) self::$trusted_hosts[] = $host;
+		return( $url );
+	}
+
+	// Per transaction secret, added to the callback urls handed to the gateway. The ids are
+	// sequential, so an id alone must not be enough to fail or cancel a transaction.
+	public function callback_token( $payment_id ) {
+		return( substr( hash_hmac( 'sha256', 'sp-callback|' . absint( $payment_id ), wp_salt( 'auth' ) ), 0, 24 ) );
+	}
+
+	// May the current request fail / cancel this transaction?
+	public function can_close( $payment_id ) {
+		if ( !$payment_id || !is_scalar( $payment_id ) ) return( false );
+		if ( in_array( absint( $payment_id ), $this->registered, true ) ) return( true );
+		$token = $_REQUEST[ self::CALLBACK_TOKEN ] ?? null;
+		return( is_string( $token ) && hash_equals( $this->callback_token( $payment_id ), $token ) );
+	}
+
+	// Signs a redirect url set by the site (shortcode, block, integration), so it can travel
+	// through the browser and still be told apart from one made up by the visitor.
+	public function redirect_signature( $url ) {
+		// Shortcode attributes may hold &amp; where the browser posts back &
+		return( substr( hash_hmac( 'sha256', 'sp-redirect|' . esc_url_raw( str_replace( '&amp;', '&', $url ) ), wp_salt( 'auth' ) ), 0, 32 ) );
+	}
+
+	// The redirect_url of the given params when it is signed by us or on an allowed host.
+	public function valid_redirect( $params ) {
+		$url = isset( $params[ 'redirect_url' ] ) && is_string( $params[ 'redirect_url' ] ) ? esc_url_raw( $params[ 'redirect_url' ] ) : '';
+		if ( !$url ) return( '' );
+		$signature = $params[ 'redirect_sig' ] ?? null;
+		if ( is_string( $signature ) && hash_equals( $this->redirect_signature( $url ), $signature ) ) return( self::trust_redirect( $url ) );
+		return( self::sanitize_redirect( $url, '' ) );
 	}
 
 	public function init( $callback = null ) {
@@ -291,7 +348,12 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		$sql = $wpdb->prepare( "SELECT * FROM " . $wpdb->prefix.self::$table_name . " WHERE `transaction_id` IS NOT NULL AND `retries` < " . self::$max_retries . " AND (`status` = 'pending' OR (`status` = 'success' AND  `confirmation_code` IS NULL)) AND `archived` = 0 AND `created` < DATE_SUB(NOW(), INTERVAL %d MINUTE)", $mins );
 		$transactions = $wpdb->get_results( $sql , 'ARRAY_A' );
 		foreach( $transactions as $transaction ) {
-			self::verify( $transaction[ 'id' ] );
+			// One transaction that cannot be checked must not hold back the others.
+			try {
+				self::verify( $transaction[ 'id' ] );
+			} catch ( Exception $e ) {
+				error_log( 'Simple Payment: ' . $e->getMessage() );
+			}
 		}
 		do_action( 'sp_process_verify' );
 	}
@@ -338,25 +400,49 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 	}
 
 	function status( $params = [] ) {
-		$params = apply_filters( 'sp_payment_status_filter', $params, $this->engine );
-		$data = isset( $params[ 'payment_id' ] ) ? $this->fetch( $params[ 'payment_id' ] ) : [];
-		// When we can identify the transaction, bind to the engine that created it and only
-		// advance a still-open one (prevents engine spoofing and replaying a resolved one).
-		if ( $data ) {
-			if ( !empty( $data[ 'engine' ] ) && $this->engine && strcasecmp( (string) $this->engine::$name, (string) $data[ 'engine' ] ) !== 0 ) throw new Exception( 'ENGINE_MISMATCH', 403 );
-			if ( isset( $data[ 'status' ] ) && $data[ 'status' ] === self::TRANSACTION_SUCCESS ) return( true );
-			if ( isset( $data[ 'status' ] ) && !in_array( $data[ 'status' ], [ self::TRANSACTION_NEW, self::TRANSACTION_PENDING ], true ) ) throw new Exception( 'TRANSACTION_NOT_PENDING', 409 );
-		}
+		// Only a transaction we can identify, created by this engine and still open may be
+		// advanced (prevents engine spoofing and replaying a resolved one).
+		$record = $this->callback_record( $params );
+		if ( !$record ) return( false );
+		$this->payment_id = $record[ 'id' ];
+		if ( strcasecmp( (string) $this->engine::$name, (string) $record[ 'engine' ] ) !== 0 ) throw new Exception( 'ENGINE_MISMATCH', 403 );
+		if ( $record[ 'status' ] === self::TRANSACTION_SUCCESS ) return( true );
+		if ( !in_array( $record[ 'status' ], self::OPEN_STATUSES, true ) ) throw new Exception( 'TRANSACTION_NOT_PENDING', 409 );
+		$request = $params;
+		$params = apply_filters( 'sp_payment_status_filter', $this->bind( $request, $record ), $this->engine );
 		$status = false;
-		if ( $code = parent::status( array_merge( $data, $params ) ) ) {
-			$params[ 'confirmation_code' ] = $code;
-			$status = self::update( $this->payment_id ? : $this->engine->transaction, [
+		if ( $code = parent::status( $params ) ) {
+			$status = (bool) self::update( $record[ 'id' ], [
 				'status' => self::TRANSACTION_SUCCESS,
 				'confirmation_code' => $code,
-			], !$this->payment_id );
+			], false, self::OPEN_STATUSES );
+			$params = $this->bind( $request, $this->fetch( $record[ 'id' ] ) );
+			// The customer's return finds the transaction already completed, so this is
+			// where the integrations learn about it.
+			if ( $status ) do_action( 'sp_payment_success', $params );
 		}
 		do_action( 'sp_payment_status', $params, $this->engine );
 		return( $status );
+	}
+
+	// Find the stored transaction a gateway callback refers to: by our own payment id, or
+	// else by the gateway reference stored with it.
+	protected function callback_record( $params ) {
+		$payment_id = $this->engine->payment_id( $params );
+		if ( $payment_id ) return( is_scalar( $payment_id ) ? $this->fetch( $payment_id ) : null );
+		$transaction_id = $this->engine->transaction_id( $params );
+		return( $transaction_id && is_scalar( $transaction_id ) ? $this->fetch( $transaction_id, $this->engine::$name ) : null );
+	}
+
+	// Merge a callback request with its stored transaction. Whatever we stored wins, and what
+	// identifies the payment is never taken from the request, even if we have no value for it.
+	protected function bind( $params, $record ) {
+		$bound = array_merge( $params, array_filter( $record, function( $value ) { return( $value !== null ); } ) );
+		foreach ( [ 'source', 'source_id', 'user_id', 'token', 'confirmation_code', self::TRANSACTION_ID, self::PAYMENTS, self::CURRENCY, self::AMOUNT, self::ENGINE ] as $field ) $bound[ $field ] = $record[ $field ] ?? null;
+		$bound[ self::PAYMENT_ID ] = $record[ 'id' ];
+		// Gateways report their own status under this name.
+		if ( isset( $params[ 'status' ] ) ) $bound[ 'status' ] = $params[ 'status' ];
+		return( $bound );
 	}
 
 	function payment_id( $params = [], $engine = null ) {
@@ -382,7 +468,7 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		// resolved one (the ids are sequential, so ownership must be enforced here).
 		if ( !$record ) return( false );
 		if ( $record[ 'status' ] === self::TRANSACTION_SUCCESS ) return( true );
-		if ( !in_array( $record[ 'status' ], [ self::TRANSACTION_NEW, self::TRANSACTION_PENDING ], true ) ) throw new Exception( 'TRANSACTION_NOT_PENDING', 409 );
+		if ( !in_array( $record[ 'status' ], self::OPEN_STATUSES, true ) ) throw new Exception( 'TRANSACTION_NOT_PENDING', 409 );
 		$params = apply_filters( 'sp_payment_post_process_filter', $params, $this->engine );
 		if ( parent::post_process( $params ) ) {
 			$args = [
@@ -395,7 +481,9 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 				$user_id = $this->create_user( $params );
 				if ( $user_id ) $args[ 'user_id' ] = $user_id;
 			}
-			self::update( $this->payment_id ? : $this->engine->transaction, $args , !$this->payment_id );
+			// Someone else (the status callback) may have resolved it while we were verifying.
+			if ( !self::update( $record[ 'id' ], $args, false, self::OPEN_STATUSES ) ) return( $this->fetch( $record[ 'id' ] )[ 'status' ] === self::TRANSACTION_SUCCESS );
+			$this->completed = $record[ 'id' ];
 			do_action( 'sp_payment_post_process', $params, $this->engine );
 			return( true );
 		}
@@ -434,6 +522,12 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		//if ( !isset( $params[ 'payment_id' ] ) || !$params[ 'payment_id' ] ) $params[ 'payment_id' ] = 
 		$params = apply_filters( 'sp_payment_pre_process_filter', $params, $this->engine );
 		//if ( empty( $params[ 'payment_id' ] ) )
+		unset( $params[ 'redirect_sig' ] );
+		if ( !empty( $params[ 'redirect_url' ] ) ) {
+			// A visitor supplied url was already validated by callback().
+			$params[ 'redirect_url' ] = esc_url_raw( $params[ 'redirect_url' ] );
+			$params[ 'redirect_sig' ] = $this->redirect_signature( $params[ 'redirect_url' ] );
+		}
 		$params[ 'payment_id' ] = $this->payment_id = $this->register( $params );
 		try {
 			$process = parent::pre_process( $params );
@@ -512,37 +606,29 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 					break;
 				case self::OPERATION_SUCCESS:
 					$rmop = false;
-					$this->payment_id = $this->payment_id( $_REQUEST, $engine );
-					$url = isset( $_REQUEST[ 'redirect_url' ] ) && $_REQUEST[ 'redirect_url' ] ? esc_url_raw( $_REQUEST[ 'redirect_url' ] ) : self::param( 'redirect_url' );
-					if ( !$url && $this->payment_id ) {
-						$payment = $this->fetch( $this->payment_id );
-						if ( isset( $payment[ 'parameters' ] ) && $payment[ 'parameters' ] ) {
-							$payment_parameters = json_decode( $payment[ 'parameters' ], true );
-							if ( isset( $payment_parameters[ 'redirect_url' ] ) && $payment_parameters[ 'redirect_url' ] ) $url = $payment_parameters[ 'redirect_url' ];
-						}
-					}
-					if ( !$url ) $url = $this->callback_url();
-					if ( !$url ) $url = get_bloginfo( 'url' );
+					$this->setEngine( $engine );
+					$record = $this->callback_record( $_REQUEST );
+					$this->payment_id = $record ? $record[ 'id' ] : null;
 					// TODO: consider only passing _GET, or  transient the data to the next page, not via query.
 					set_transient( 'sp-payment-last', $_REQUEST );
-					$url .= ( strpos( $url, '?' ) ? '&' : '?' );// . http_build_query( $_REQUEST );
-					$url = remove_query_arg( self::OP, $url );
-					if ( isset( $_REQUEST[ 'redirect_url' ] ) ) remove_query_arg( 'redirect_url', $url );
-					parse_str( parse_url( $url, PHP_URL_QUERY ), $vars );
-					if ( isset( $vars[ 'target' ] ) && $vars[ 'target' ] ) $target = $vars[ 'target' ];
 					try {
-						if ( isset( $_REQUEST[ self::PAYMENT_ID ] ) && $_REQUEST[ self::PAYMENT_ID ] ) {
-							$record = $this->fetch( $_REQUEST[ self::PAYMENT_ID ] );
-							$params = array_merge( is_array( $record ) ? $record : [], $_REQUEST );
-							// Identity / binding fields must come from the stored transaction, never
-							// from the request, so a caller cannot retarget the completion (e.g. point
-							// source_id at another Gravity Forms entry or WooCommerce order).
-							if ( is_array( $record ) ) foreach ( [ 'source', 'source_id', self::ENGINE, self::AMOUNT ] as $sp_f ) if ( isset( $record[ $sp_f ] ) ) $params[ $sp_f ] = $record[ $sp_f ];
-						} else $params = $_REQUEST;
-						// Only treat the payment as successful - and fire the success action that
-						// integrations (Gravity Forms, etc.) act on - when post_process actually
-						// verified and completed it.
-						if ( $this->post_process( $params, $engine ) ) do_action( 'sp_payment_success', $params );
+						// Identity / binding fields must come from the stored transaction, never
+						// from the request, so a caller cannot retarget the completion (e.g. point
+						// source_id at another Gravity Forms entry or WooCommerce order).
+						if ( $record ) $this->post_process( $this->bind( $_REQUEST, $record ), $engine );
+						// Only fire the success action that integrations (Gravity Forms, etc.) act on
+						// when post_process actually verified and completed the payment just now.
+						if ( $this->completed ) do_action( 'sp_payment_success', $this->bind( $_REQUEST, $this->fetch( $this->completed ) ) );
+						// The stored redirect may hold private data (e.g. an order key), so it is only
+						// used for whoever holds the transaction token or just completed the payment.
+						$url = $record && ( $this->completed || $this->can_close( $record[ 'id' ] ) ) ? $this->valid_redirect( $record ) : '';
+						if ( !$url ) $url = $this->valid_redirect( $_REQUEST );
+						if ( !$url ) $url = self::param( 'redirect_url' );
+						if ( !$url ) $url = $this->callback_url();
+						if ( !$url ) $url = get_bloginfo( 'url' );
+						$url = remove_query_arg( [ self::OP, self::CALLBACK_TOKEN ], $url );
+						parse_str( (string) parse_url( $url, PHP_URL_QUERY ), $vars );
+						if ( isset( $vars[ 'target' ] ) && $vars[ 'target' ] ) $target = $vars[ 'target' ];
 					} catch ( Exception $e ) {
 						$status[ self::OP ] = self::OPERATION_ERROR;
 						if ( trim( $e->getCode() ) ) $status[ 'status' ] = trim( $e->getCode() );
@@ -565,8 +651,9 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 				case 'payment':
 				case 'redirect':
 					try {
-						$url = $this->payment( $_REQUEST, $engine );
-						if ( $url === true ) $url = isset( $_REQUEST[ 'redirect_url' ] ) && $_REQUEST[ 'redirect_url' ] ? esc_url_raw( $_REQUEST[ 'redirect_url' ] ) : self::param( 'redirect_url' );
+						$redirect_url = $this->valid_redirect( $_REQUEST );
+						$url = $this->payment( array_merge( $_REQUEST, [ 'redirect_url' => $redirect_url ] ), $engine );
+						if ( $url === true ) $url = $redirect_url ? : self::param( 'redirect_url' );
 						if ( !$url ) {
 							$url = $this->callback_url();
 							$rmop = true;
@@ -581,7 +668,8 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 						$this->error( $status, $e->getCode(), $e->getMessage() );
 					}
 				case self::OPERATION_ERROR:
-					$this->payment_id = $this->payment_id( $_REQUEST, $engine );
+					// When falling through from a failed purchase we already hold the transaction.
+					if ( !isset( $status ) ) $this->payment_id = $this->payment_id( $_REQUEST, $engine );
 					$status = isset( $status ) ? $status : $_REQUEST;
 					$url = $this->error( $status, ( isset( $status[ 'status' ] ) ? $status[ 'status' ]  : null ), ( isset( $status[ 'message' ] ) ? $status[ 'message' ] : null ) ); // TODO: check if it gets the message key or the message
 					do_action( 'sp_payment_error', $url, $_REQUEST );
@@ -636,8 +724,7 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		do_action( 'sp_callback_' . $op, $_REQUEST, $engine );
 		do_action( 'sp_callback', $op, $_REQUEST, $engine );
 		if ( $url ) {
-			if ( $op == 'purchase ') $target = '';
-			else $target = isset( $target ) && $target ? $target : ( isset( $_REQUEST[ 'target' ] ) ? $_REQUEST[ 'target' ] : null );
+			$target = isset( $target ) && $target ? $target : ( isset( $_REQUEST[ 'target' ] ) ? $_REQUEST[ 'target' ] : null );
 			self::redirect( $url, $target );
 			wp_die();
 		}
@@ -729,14 +816,14 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		try {
 			if ( $process = $this->pre_process( $params ) ) {
 				if ( !is_array( $process ) && !is_bool( $process ) && $process !== true ) {
-					self::redirect( $process );
+					self::redirect( self::trust_redirect( $process ) );
 					wp_die();
 				}
 				// TODO: allow redirect if returned is url
 				$process = $this->process( $process );
 				if ( $process === true ) return( true );
 				if ( !$process ) return( false ); 
-				$return = is_array( $process ) ? $this->post_process( $process, $engine ) : $process;
+				$return = is_array( $process ) ? $this->post_process( $process, $engine ) : self::trust_redirect( $process );
 			}
 		} catch ( Exception $e ) {
 			$this->error( $params, $e->getCode(), $e->getMessage() );
@@ -749,26 +836,30 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		$url = $this->callback_url();
 		if ( !$url ) $url = get_bloginfo( 'url' );
 		$url .= ( strpos( $url, '?' ) ? '&' : '?' ) . http_build_query( $params );
-		$url = remove_query_arg( self::OP, $url );
-		$payment_id = isset( $params[ 'payment_id' ] ) && $params[ 'payment_id' ] ? $params[ 'payment_id' ] : $this->payment_id;
+		$url = remove_query_arg( [ self::OP, self::CALLBACK_TOKEN ], $url );
+		// A transaction created by this request wins over any payment_id the request came with.
+		$payment_id = in_array( $this->payment_id, $this->registered, true ) || empty( $params[ 'payment_id' ] ) ? $this->payment_id : $params[ 'payment_id' ];
+		// Without the transaction secret the visitor is only redirected.
+		if ( !$this->can_close( $payment_id ) ) return( $url );
 		$data = [
 			'status' => self::TRANSACTION_FAILED
 		];
-		if ( $code ) $data[ 'error_code' ] = $code;
-		if ( $description ) $data[ 'error_description' ] = substr( $description, 0, 250 );
-		if ( $this->engine->transaction ) $data[ 'transaction_id' ] = $this->engine->transaction;
-		self::update( $payment_id ? $payment_id : $this->engine->transaction, $data, !$payment_id );
+		if ( $code && is_scalar( $code ) ) $data[ 'error_code' ] = mb_substr( sanitize_text_field( wp_unslash( $code ) ), 0, 250 );
+		if ( $description && is_scalar( $description ) ) $data[ 'error_description' ] = mb_substr( sanitize_text_field( wp_unslash( $description ) ), 0, 250 );
+		if ( $this->engine && $this->engine->transaction ) $data[ 'transaction_id' ] = $this->engine->transaction;
+		self::update( $payment_id, $data, false, self::OPEN_STATUSES );
 		return( $url );
 	}
 
 	function cancel( $params = [] ) {
 		$url = $this->callback_url();
 		$url .= ( strpos( $url, '?' ) ? '&' : '?' ) . http_build_query( $params );
-		$url = remove_query_arg( self::OP, $url );
+		$url = remove_query_arg( [ self::OP, self::CALLBACK_TOKEN ], $url );
 		$payment_id = isset( $params[ 'payment_id' ] ) ? $params[ 'payment_id' ]: null;
-		self::update( $payment_id ? : $this->engine->transaction, [
+		// Without the transaction secret the visitor is only redirected.
+		if ( $this->can_close( $payment_id ) ) self::update( $payment_id, [
 			'status' => self::TRANSACTION_CANCEL
-		], !$payment_id );
+		], false, self::OPEN_STATUSES );
 		return( $url );
 	}
 
@@ -876,6 +967,7 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		$title = isset($params['title']) ? $params['title'] : null;
 		$form = isset($params['form']) ? $params['form'] : null;
 		$template = isset($params['template']) ? $params['template'] : null;
+		if ( !empty( $params[ 'redirect_url' ] ) ) $params[ 'redirect_sig' ] = $this->redirect_signature( $params[ 'redirect_url' ] );
 		switch ($type) {
 			case self::TYPE_BUTTON:
 				$url = $this->callback;
@@ -884,7 +976,7 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 				if ( $target ) $params[ 'callback' ] .= ( strpos( $params[ 'callback' ], '?' ) ? '&' : '?' ) . http_build_query( [ 'target' => $params[ 'target' ] ] );
 				$this->settings( $params );
 				return( sprintf( '<a class="btn" href="%1$s"' . ( $target ? ' target="' . esc_attr( $target ) . '"' : '' ) . '>%2$s</a>',
-								$url . '?' . http_build_query( $params ),
+								esc_url( $url . '?' . http_build_query( $params ) ),
 								esc_html( $title ? $title : 'Buy' ) ) );
 				break;
 			case self::TYPE_HIDDEN:
@@ -934,7 +1026,7 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 			'sandbox' => $this->sandbox,
 			'user_id' => $params[ 'user_id' ] ?? get_current_user_id(),
 			'ip_address' => $_SERVER[ 'REMOTE_ADDR' ] ?? null,
-			'user_agent' => $_SERVER[ 'HTTP_USER_AGENT' ] ?? null,
+			'user_agent' => self::user_agent(),
 			'parent_id' => isset( $params[ 'payment_id' ] ) ? $params[ 'payment_id' ] : null,
 			'modified' => current_time( 'mysql' ),
 			'created' => current_time( 'mysql' ),
@@ -946,10 +1038,17 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 				$wpdb->last_error
 			) );
 		$this->payment_id = $wpdb->insert_id;
+		if ( $this->payment_id ) $this->registered[] = $this->payment_id;
 		return( $this->payment_id ? : false );
 	}
 
-	protected static function update( $id, $params, $transaction_id = false ) {
+	protected static function user_agent() {
+		return( isset( $_SERVER[ 'HTTP_USER_AGENT' ] ) ? mb_substr( sanitize_text_field( wp_unslash( $_SERVER[ 'HTTP_USER_AGENT' ] ) ), 0, 250 ) : null );
+	}
+
+	// $from limits the update to transactions currently in one of these statuses. The check is
+	// part of the query itself, so two callbacks arriving together cannot both pass it.
+	protected static function update( $id, $params, $transaction_id = false, $from = null ) {
 		global $wpdb; $token = null;
 		$table_name = $wpdb->prefix . self::$table_name;
 		if ( isset( $params[ 'token' ] ) && $params[ 'token' ] ) {
@@ -960,13 +1059,16 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		// No need to update user_id, we are keeping original user
 		//$user_id = get_current_user_id();
 		//if ( $user_id ) $params[ 'user_id' ] = $user_id;
-		$result = $wpdb->update( $table_name, $params, [ 
-			( $transaction_id ? 'transaction_id' : 'id' ) => $id 
-		] );
-		if ( $result === false ) 
-			throw new Exception( 
-				sprintf( __( "Couldn't update transaction: %s", 'simple-payment' ), $wpdb->last_error ) 
-			);
+		$where = [ ( $transaction_id ? 'transaction_id' : 'id' ) => $id ];
+		$result = 0;
+		foreach ( $from ? : [ null ] as $status ) {
+			$rows = $wpdb->update( $table_name, $params, $status ? $where + [ 'status' => $status ] : $where );
+			if ( $rows === false ) 
+				throw new Exception( 
+					sprintf( __( "Couldn't update transaction: %s", 'simple-payment' ), $wpdb->last_error ) 
+				);
+			$result += $rows;
+		}
 		if ( isset( $token ) && $token ) {
 			do_action( 'sp_creditcard_token', $token, ( $id ? $id : $transaction_id ), $params );
 		}
@@ -984,12 +1086,14 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 			$sql = "SELECT * FROM " . $table_name . " WHERE `id` = %d LIMIT 1";
 			$sql = sprintf( $sql, absint( $id ) );
 		} else {
-			$sql = "SELECT * FROM " . $table_name . " WHERE `engine` = '%s' AND `transaction_id` = %d LIMIT 1";
-			$sql = sprintf( $sql, esc_sql( $engine ), esc_sql( $id ) );
+			$sql = "SELECT * FROM " . $table_name . " WHERE `engine` = %s AND `transaction_id` = %s ORDER BY `status` IN ( 'created', 'pending' ) DESC, `id` DESC LIMIT 1";
+			$sql = $wpdb->prepare( $sql, $engine, $id );
 		}
 		$result = $wpdb->get_results( $sql , 'ARRAY_A' );
 		$data = count( $result ) ? $result[ 0 ] : null;
-		if ( $data && isset( $data[ 'parameters' ] ) && $data[ 'parameters' ] ) $data = array_merge( json_decode( $data[ 'parameters' ], true ), $data );
+		if ( $data && isset( $data[ 'parameters' ] ) && $data[ 'parameters' ] ) $data = array_merge( json_decode( $data[ 'parameters' ], true ) ? : [], $data );
+		// The stored parameters may hold a payment_id the purchase request came with.
+		if ( $data ) $data[ self::PAYMENT_ID ] = $data[ 'id' ];
 		return( $data );
 	}
 
@@ -1010,6 +1114,7 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 	public static function verify( $id = null, $counter = true ) {
 		$sp = self::instance();
 		$transaction = $sp->fetch( $id );
+		if ( !$transaction ) return;
 		$sp->payment_id = $transaction[ 'id' ];
 		$sp->setEngine( $transaction[ 'engine' ] );
 		$retries = intval( $transaction[ 'retries' ] ) + 1;
@@ -1031,7 +1136,7 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 			$data[ 'error_description' ] = substr( $e->getMessage(), 0, 250 );
 		}
 		if ( $retries >= self::$max_retries ) {
-			if ( $transaction[ 'status' ] != self::TRANSACTION_SUCCESS ) $data[ 'status' ] = self::TRANSACTION_FAILED;
+			if ( $transaction[ 'status' ] != self::TRANSACTION_SUCCESS ) self::update( $transaction[ 'id' ], [ 'status' => self::TRANSACTION_FAILED ], false, self::OPEN_STATUSES );
 		}
 		if ( $counter ) {
 			$data[ 'retries' ] = $retries;
@@ -1100,7 +1205,7 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 			if ( $payment_id ) $params[ 'payment_id' ] = $payment_id;
 		}
 		if ( !isset( $params[ 'ip_address' ] ) ) $params[ 'ip_address' ] = $_SERVER[ 'REMOTE_ADDR' ];
-		if ( !isset( $params[ 'user_agent' ] ) ) $params[ 'user_agent' ] = $_SERVER[ 'HTTP_USER_AGENT' ];
+		if ( !isset( $params[ 'user_agent' ] ) ) $params[ 'user_agent' ] = self::user_agent();
 		if ( $id ) {
 			$params[ 'modified' ] = current_time( 'mysql' );
 			$result = $wpdb->update( $wpdb->prefix . 'sp_' . $tablename, apply_filters( 'sp_transaction_save', $params ), [ 'id' => $id ] );
@@ -1113,35 +1218,38 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		return( $result != null ? $wpdb->insert_id : false );
 	}
 
-	public static function sanitize_redirect( $url ) {
-		$safe = self::param( 'safe_redirect', false );
-		if ( $safe ) {
-			$url = wp_validate_redirect( $url, home_url() );
-		}
+	// Always limited to http(s) urls on an allowed host, see redirect_hosts(). The Safe Redirect
+	// setting additionally extends WordPress' own list of allowed redirect hosts.
+	public static function sanitize_redirect( $url, $fallback = null ) {
+		$hosts = [ self::instance(), 'redirect_hosts' ];
+		add_filter( 'allowed_redirect_hosts', $hosts );
+		$url = wp_validate_redirect( esc_url_raw( (string) $url, [ 'http', 'https' ] ), $fallback ?? home_url() );
+		remove_filter( 'allowed_redirect_hosts', $hosts );
 		return( $url );
 	}
 
 	public static function redirect( $url, $target = '', $return = false ) {
-		$targets = explode( ':', $target ? $target : '' );
+		$targets = explode( ':', is_string( $target ) ? $target : '' );
 		$target = sanitize_text_field( $targets[ 0 ] );
 		$redirect = '';
 		$url = self::sanitize_redirect( $url );
+		$js = self::js_string( $url );
 		switch ( $target ) {
 			case '_top':
-				$redirect = '<html><head><script type="text/javascript"> top.location.replace("' . $url . '"); </script></head><body></body</html>'; 
+				$redirect = '<html><head><script type="text/javascript"> top.location.replace(' . $js . '); </script></head><body></body</html>'; 
 				break;
 			case '_parent':
-				$redirect = '<html><head><script type="text/javascript"> parent.location.replace("' . $url . '"); </script></head><body></body</html>'; 
+				$redirect = '<html><head><script type="text/javascript"> parent.location.replace(' . $js . '); </script></head><body></body</html>'; 
 				break;
 			case 'javascript':
-				$redirect = '<html><head><script type="text/javascript"> ' . apply_filters( 'sp_javascript_redirect', null,  $targets[ 1 ] ) . ' </script></head><body></body</html>'; 
+				$redirect = '<html><head><script type="text/javascript"> ' . apply_filters( 'sp_javascript_redirect', null, self::js_name( $targets[ 1 ] ?? '' ) ) . ' </script></head><body></body</html>'; 
 				break;
 			case '_blank':
-				$redirect = '<html><head><script type="text/javascript"> var win = window.open("' . $url . '", "_blank"); win.focus(); </script></head><body></body</html>'; 
+				$redirect = '<html><head><script type="text/javascript"> var win = window.open(' . $js . ', "_blank"); win.focus(); </script></head><body></body</html>'; 
 				break;
 			case '_self':
 			default:
-				$redirect = '<html><head><script type="text/javascript"> location.replace("' . $url . '"); </script></head><body></body</html>'; 
+				$redirect = '<html><head><script type="text/javascript"> location.replace(' . $js . '); </script></head><body></body</html>'; 
 				if ( !$return ) {
 					// URL was previously santized so it is safe_redirect
 					wp_redirect( $url );
@@ -1150,6 +1258,16 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 		}
 		if ( !$return ) echo $redirect;
 		else return( $redirect );
+	}
+
+	// Quoted string that is safe to print inside an inline script.
+	public static function js_string( $value ) {
+		return( wp_json_encode( $value, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES ) );
+	}
+
+	// The visitor picks the argument passed to sp_javascript_redirect; keep it a plain name.
+	public static function js_name( $value ) {
+		return( preg_replace( '/[^\w.\-]/', '', (string) $value ) );
 	}
 	
 }

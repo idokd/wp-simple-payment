@@ -182,7 +182,6 @@ class WooCommerce extends Engine {
    * Customer returned to the success url - verify the remote order is paid.
    */
   public function post_process( $params ) {
-    if ( isset( $params[ 'transaction_id' ] ) && $params[ 'transaction_id' ] ) $this->transaction = $params[ 'transaction_id' ];
     $this->confirmation_code = $this->verify( $params );
     return( $this->confirmation_code ? true : false );
   }
@@ -192,8 +191,6 @@ class WooCommerce extends Engine {
    */
   public function status( $params ) {
     parent::status( $params );
-    $id = $this->incoming_order_id( $params );
-    if ( $id ) $this->transaction = $id;
     $this->confirmation_code = $this->verify( $params );
     return( $this->confirmation_code );
   }
@@ -204,9 +201,26 @@ class WooCommerce extends Engine {
   public function feedback( $params ) {
     $id = $this->incoming_order_id( $params );
     if ( !$id ) return( false );
-    $this->transaction = $id;
-    $this->confirmation_code = $this->verify( $params );
+    $this->confirmation_code = $this->verify( $id );
     return( [ 'transaction_id' => $this->transaction ] );
+  }
+
+  // A webhook only carries the remote order id, which we stored as the transaction id.
+  public function transaction_id( $params ) {
+    return( $this->incoming_order_id( $params ) );
+  }
+
+  /**
+   * The remote order is the one created for our transaction, and it is not worth less.
+   * The remote store may add taxes / fees, so a higher total is fine.
+   */
+  protected function belongs( $response, $transaction ) {
+    if ( !isset( $response[ 'id' ], $response[ 'total' ], $transaction[ 'id' ] ) || (string) $response[ 'id' ] !== (string) $this->transaction ) return( false );
+    $payment_id = null;
+    foreach ( (array) ( $response[ 'meta_data' ] ?? [] ) as $meta ) if ( isset( $meta[ 'key' ], $meta[ 'value' ] ) && $meta[ 'key' ] === 'sp_payment_id' ) $payment_id = $meta[ 'value' ];
+    if ( !is_scalar( $payment_id ) || (string) $payment_id !== (string) $transaction[ 'id' ] ) return( false );
+    if ( !empty( $response[ 'currency' ] ) && !empty( $transaction[ 'currency' ] ) && strcasecmp( $response[ 'currency' ], $transaction[ 'currency' ] ) !== 0 ) return( false );
+    return( round( (float) $transaction[ 'amount' ] - (float) $response[ 'total' ], 2 ) <= 0.01 );
   }
 
   /**
@@ -214,8 +228,7 @@ class WooCommerce extends Engine {
    * Returns the confirmation code (order transaction id / number) or false.
    */
   public function verify( $transaction = null ) {
-    if ( is_array( $transaction ) && isset( $transaction[ 'transaction_id' ] ) && $transaction[ 'transaction_id' ] ) $this->transaction = $transaction[ 'transaction_id' ];
-    else if ( $transaction && !is_array( $transaction ) ) $this->transaction = $transaction;
+    $this->transaction = is_array( $transaction ) ? ( $transaction[ 'transaction_id' ] ?? null ) : $transaction;
     if ( !$this->transaction ) return( false );
 
     $response = $this->request( 'GET', 'orders/' . rawurlencode( $this->transaction ) );
@@ -235,6 +248,7 @@ class WooCommerce extends Engine {
       throw new Exception( $message, isset( $response[ 'data' ][ 'status' ] ) ? intval( $response[ 'data' ][ 'status' ] ) : 500 );
     }
 
+    if ( is_array( $transaction ) && !$this->belongs( $response, $transaction ) ) throw new Exception( 'WOOCOMMERCE_ORDER_MISMATCH', 403 );
     if ( in_array( $status, $this->paid_statuses() ) ) {
       $this->confirmation_code = isset( $response[ 'transaction_id' ] ) && $response[ 'transaction_id' ] ? $response[ 'transaction_id' ] : ( isset( $response[ 'number' ] ) ? $response[ 'number' ] : $this->transaction );
       return( $this->confirmation_code );

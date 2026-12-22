@@ -15,9 +15,9 @@ $list->prepare_items();
 	<div class="transaction-overview">
 	<?php
 	$payment = SimplePaymentPlugin::instance()->fetch( $_REQUEST[ 'id' ] );
-	foreach( $payment as $key => $value ) {
+	foreach( $payment ? : [] as $key => $value ) {
 		if ( ! empty( $value ) ) {
-			echo '<div class="transaction-item item-' . $key . '"><strong>' . esc_html( ucfirst( $key ) ) . ':</strong> ' . ( !is_array( $value ) ? esc_html( $value ) : '<pre class="json">' . json_encode( $value ) . '</pre>' ) . '</div>';
+			echo '<div class="transaction-item item-' . esc_attr( $key ) . '"><strong>' . esc_html( ucfirst( $key ) ) . ':</strong> ' . ( !is_array( $value ) ? esc_html( $value ) : '<pre class="json">' . esc_html( wp_json_encode( $value ) ) . '</pre>' ) . '</div>';
 		}
 	}
 	?>

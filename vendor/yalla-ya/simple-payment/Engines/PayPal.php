@@ -8,6 +8,7 @@ use PayPal\Api\Item;
 use PayPal\Api\ItemList;
 use PayPal\Api\Payer;
 use PayPal\Api\Payment;
+use PayPal\Api\PaymentExecution;
 use PayPal\Api\RedirectUrls;
 use PayPal\Api\Transaction;
 use PayPal\Auth\OAuthTokenCredential;
@@ -42,17 +43,33 @@ class PayPal extends Engine {
     if ($this->clientId && $this->password) $this->context = $this->getApiContext($this->clientId, $this->password);
   }
 
-  public function verify($id) {
-    $payment = Payment::get($id, $this->context);
-    if ($payment->getState() == 'failed') throw new Exception($payment->getFailureReason(), $payment->getState());
-    if ($payment->getState() == 'approved') return($payment->getPayer());
-    return(false);
+  public function verify($transaction) {
+    $this->transaction = is_array( $transaction ) ? $transaction['transaction_id'] : $transaction;
+    if ( !$this->transaction || !$this->context ) return( false );
+    $payment = Payment::get( $this->transaction, $this->context );
+    if ($payment->getState() == 'failed') throw new \Exception( (string) $payment->getFailureReason(), 500 );
+    return( $this->approved( $payment, $transaction ) );
+  }
+
+  // The payment is approved, and for the amount and currency of our transaction.
+  protected function approved( $payment, $transaction ) {
+    if ( !$payment || $payment->getState() != 'approved' ) return( false );
+    if ( is_array( $transaction ) && !$this->amount_matches( $payment, $transaction ) ) return( false );
+    $this->confirmation_code = $payment->getId();
+    return( (bool) $this->confirmation_code );
+  }
+
+  protected function amount_matches( $payment, $transaction ) {
+    $transactions = $payment->getTransactions();
+    $amount = $transactions && isset( $transactions[0] ) ? $transactions[0]->getAmount() : null;
+    return( $amount && $amount->getCurrency() && self::matches( $transaction, $amount->getTotal(), $amount->getCurrency() ) );
   }
 
   public function post_process($params) {
     //&paymentId=PAYID-LWNTCSI09697453H2945450G&token=EC-8A964303H1112514L&PayerID=DA5RML92QXCAE
 
-    $this->transaction = isset( $_REQUEST['paymentId'] ) ? $_REQUEST['paymentId'] : ( isset( $params['transaction_id'] ) ? $params['transaction_id'] : null );
+    // Always the payment created for this transaction, never the paymentId of the request.
+    $this->transaction = isset( $params['transaction_id'] ) ? $params['transaction_id'] : null;
     $this->save([
       'transaction_id' => $this->transaction,
       'url' => '',
@@ -65,17 +82,13 @@ class PayPal extends Engine {
     // accepting it. A forged callback (or engine=PayPal spoof) must not complete an order.
     if ( !$this->transaction || !$this->context ) return( false );
     $payment = Payment::get( $this->transaction, $this->context );
-    if ( !$payment || $payment->getState() != 'approved' ) return( false );
-    // When the order amount / currency are known, they must match what PayPal captured.
-    if ( isset( $params['amount'] ) && $params['amount'] !== '' ) {
-      $transactions = $payment->getTransactions();
-      $amount = ( $transactions && isset( $transactions[0] ) ) ? $transactions[0]->getAmount() : null;
-      if ( !$amount ) return( false );
-      if ( abs( (float) $amount->getTotal() - (float) $params['amount'] ) > 0.01 ) return( false );
-      $currency = isset( $params['currency'] ) && $params['currency'] ? $params['currency'] : null;
-      if ( $currency && strcasecmp( (string) $amount->getCurrency(), (string) $currency ) !== 0 ) return( false );
+    // The payer approved it on PayPal, it still has to be executed to be charged.
+    if ( $payment && $payment->getState() == 'created' && !empty( $_REQUEST['PayerID'] ) && is_string( $_REQUEST['PayerID'] ) && $this->amount_matches( $payment, $params ) ) {
+      $execution = new PaymentExecution();
+      $execution->setPayerId( sanitize_text_field( $_REQUEST['PayerID'] ) );
+      $payment = $payment->execute( $execution, $this->context );
     }
-    return( true );
+    return( $this->approved( $payment, $params ) );
   }
 
   public function process($params) {

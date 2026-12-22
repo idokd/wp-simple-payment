@@ -180,7 +180,7 @@ class Transaction_List extends leewillis77\WpListTableExportable\WpListTableExpo
         ], menu_page_url( 'simple-payments', false ) ), __( 'Verify', 'simple-payment' ) ),
       ];
     }
-    $actions[ 'details' ] = sprintf( '<a href="?page=simple-payments-details&id=%s&engine=%s">%s</a>', $item[ 'id' ], $item[ 'engine' ], __( 'Details', 'simple-payment' ) );
+    $actions[ 'details' ] = sprintf( '<a href="?page=simple-payments-details&id=%s&engine=%s">%s</a>', absint( $item[ 'id' ] ), rawurlencode( (string) $item[ 'engine' ] ), __( 'Details', 'simple-payment' ) );
     return( $title . $this->row_actions( $actions ) );
   }
 
@@ -231,7 +231,8 @@ class Transaction_List extends leewillis77\WpListTableExportable\WpListTableExpo
   public function column_user_id($item) {
     if (!$item) return('');
     $user = get_userdata($item['user_id']);
-    return($user ? $user->display_name : '');
+    if ( !$user ) return( '' );
+    return( $this->is_export() ? $user->display_name : esc_html( $user->display_name ) );
   }
 
   public function column_cb( $item ) {
@@ -300,7 +301,7 @@ class Transaction_List extends leewillis77\WpListTableExportable\WpListTableExpo
 
   public function verify_transaction( $id ) {
     add_action( 'sp_payment_verify', function( $params ) {
-      set_transient( 'sp_message', sprintf( __( "Verification result for %s:<br />%s", 'simple-payment' ),  $params[ 'id' ], json_encode( $params ) ) );
+      set_transient( 'sp_message', sprintf( __( "Verification result for %s:<br />%s", 'simple-payment' ),  absint( $params[ 'id' ] ), esc_html( wp_json_encode( $params ) ) ) );
     } );
     $result = SimplePaymentPlugin::verify( $id );
   }
