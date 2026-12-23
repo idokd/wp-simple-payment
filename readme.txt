@@ -121,6 +121,11 @@ Also you can contact me on my personal page [Ido Kobelkowsky](https://wordpress.
 
 I hope it is useful for you and look forward to reading your reviews! 😉 Thanks!
 
+== Upgrade Notice ==
+
+= 2.5.25 =
+Security release, please update. Before updating, check your currency (YaadPay) and Direct Debit Terminal (Cardcom) settings, as both now take effect. YaadPay also needs "Verify by signature in the payment page" enabled in your terminal.
+
 == Changelog ==
 
 = 2.5.25 =
