@@ -1029,7 +1029,7 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 			'amount' => self::tofloat( $params[ self::AMOUNT ] ),
 			'concept' => $params[ 'product' ] ?? ( isset( $params[ self::PRODUCT ] ) ? $params[ self::PRODUCT ] : null ),
 			'payments' => isset( $params[ self::PAYMENTS ] ) ? $params[ self::PAYMENTS ] : null,
-			'parameters' => $this->sanitize_pci_dss( json_encode( $params ) ),
+			'parameters' => json_encode( $this->mask_params( $params ) ),
 			'url' => wp_get_referer() ? $this->sanitize_pci_dss(wp_get_referer()) : '',
 			'status' => self::TRANSACTION_NEW,
 			'sandbox' => $this->sandbox,
@@ -1168,6 +1168,20 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 			'archived' => false
 		] );
 		do_action( 'sp_payment_unarchive', $id );
+	}
+
+	// Masks the card details in each value on its own. Our own fields are kept as they are: an
+	// order number, an amount or a url that happens to contain the digits of the CVV has to survive.
+	protected function mask_params( $params ) {
+		$keep = [ 'source', 'source_id', 'payment_id', self::TRANSACTION_ID, 'redirect_url', 'redirect_sig', self::AMOUNT, self::CURRENCY, 'source_amount', 'source_currency' ];
+		$params = json_decode( json_encode( $params ), true ) ? : [];
+		array_walk_recursive( $params, function( &$value, $key ) use ( $keep ) {
+			if ( in_array( $key, $keep, true ) || is_bool( $value ) || $value === null ) return;
+			// The spaces let a value that is nothing but the CVV match as well.
+			$masked = substr( $this->sanitize_pci_dss( ' ' . $value . ' ' ), 1, -1 );
+			if ( $masked !== (string) $value ) $value = $masked;
+		} );
+		return( $params );
 	}
 
 	public function sanitize_pci_dss($value) {

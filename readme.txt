@@ -136,6 +136,7 @@ I hope it is useful for you and look forward to reading your reviews! 😉 Thank
 * Fixed (YaadPay): the currency of the payment is now sent to YaadPay and checked upon return. Until now it was not sent, so the payment page always charged in the terminal's default currency (usually ILS). Please check your currency setting before updating.
 * Fixed (YaadPay): the signature of the return and the answer of the verification are now read as documented by YaadPay / Hyp, so that genuine payments complete. "Verify by signature in the payment page" has to be enabled in the settings of your terminal.
 * Fixed (YaadPay): a payment with a saved card is marked successful once approved.
+* Fixed: hiding the card details in the stored transaction no longer damages an order number, amount or return address that happens to contain the same digits as the CVV.
 * Fixed (WooCommerce): when a pending payment is confirmed later on, by the scheduled check or by "Verify", its order is now completed as well.
 
 = 2.5.23 =
