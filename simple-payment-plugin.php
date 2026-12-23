@@ -821,7 +821,16 @@ class SimplePaymentPlugin extends SimplePayment\SimplePayment {
 				}
 				// TODO: allow redirect if returned is url
 				$process = $this->process( $process );
-				if ( $process === true ) return( true );
+				if ( $process === true ) {
+					// Charged without leaving the site (e.g. a saved card), so there is no
+					// post_process() to complete the transaction.
+					if ( $this->engine->confirmation_code ) self::update( $this->payment_id, [
+						'status' => self::TRANSACTION_SUCCESS,
+						'confirmation_code' => $this->engine->confirmation_code,
+						'transaction_id' => $this->engine->transaction,
+					], false, self::OPEN_STATUSES );
+					return( true );
+				}
 				if ( !$process ) return( false ); 
 				$return = is_array( $process ) ? $this->post_process( $process, $engine ) : self::trust_redirect( $process );
 			}

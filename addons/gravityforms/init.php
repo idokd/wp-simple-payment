@@ -802,7 +802,7 @@ class GFSimplePayment extends GFPaymentAddOn {
 			return( $auth );
 		}
 
-		if ( $this->redirect_url === true || !$this->redirect_url ) {
+		if ( $this->redirect_url === true ) {
 			$captured_payment = array(
 				// Possible name for setup fee
 				'is_success'     => true,
@@ -827,6 +827,7 @@ class GFSimplePayment extends GFPaymentAddOn {
 			$auth = array(
 				'is_authorized'    => false,
 				'transaction_id'   => $this->SPWP->engine->transaction,
+				'error_message'    => $this->redirect_url ? '' : __( 'The payment was not approved.', 'simple-payment' ),
 				'captured_payment' => $captured_payment,
 			);
 		}

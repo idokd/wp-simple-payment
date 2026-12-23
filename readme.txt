@@ -131,6 +131,12 @@ I hope it is useful for you and look forward to reading your reviews! 😉 Thank
 * Fixed (PayPal): a payment approved by the customer through the PayPal API is now executed upon return.
 * Fixed (Cardcom): the "Direct Debit Terminal" setting is now sent to Cardcom when a standing order is created. Until now it was ignored and standing orders were always created on the main terminal. Please check the value of this setting before updating: new standing orders will start using it. Existing standing orders are not changed.
 * Fixed (Cardcom): a monthly payment creates its standing order only once, also when the status callback and the customer's return arrive together. If Cardcom does not give a clear answer, the payment stays successful, the standing order is not requested again, and the transaction history asks you to check it in Cardcom.
+* Security (WooCommerce): the amount and currency charged are always those of the order, a direct charge is checked against the order before completing it, and a saved card can only be used by the customer it belongs to.
+* Security (Gravity Forms): a direct charge that was not approved is no longer recorded as captured.
+* Fixed (YaadPay): the currency of the payment is now sent to YaadPay and checked upon return. Until now it was not sent, so the payment page always charged in the terminal's default currency (usually ILS). Please check your currency setting before updating.
+* Fixed (YaadPay): the signature of the return and the answer of the verification are now read as documented by YaadPay / Hyp, so that genuine payments complete. "Verify by signature in the payment page" has to be enabled in the settings of your terminal.
+* Fixed (YaadPay): a payment with a saved card is marked successful once approved.
+* Fixed (WooCommerce): when a pending payment is confirmed later on, by the scheduled check or by "Verify", its order is now completed as well.
 
 = 2.5.23 =
 * Fixed (Cardcom): monthly (recurring / standing order) payments no longer skip creating the Cardcom standing order. Since 2.5.6 the plugin stops processing a payment once Cardcom's status callback has marked it successful, so with "Process Recurring Upon" set to Post Process the standing order was never created. It is now created by whichever path (status callback or customer return) completes the payment first, so the setting no longer affects whether it is created.

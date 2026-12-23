@@ -95,6 +95,13 @@ function sp_wc_validate_order_payment( $order, $payment ) {
 
 add_action( 'plugins_loaded', 'sp_wc_gateway_init', 11 );
 
+// A pending payment that is confirmed later on, by the cron or by an admin, pays its order.
+add_action( 'sp_payment_verify', function( $payment ) {
+    if ( !function_exists( 'WC' ) || ( $payment[ 'source' ] ?? '' ) !== 'woocommerce' || empty( $payment[ 'source_id' ] ) || empty( $payment[ 'confirmation_code' ] ) || $payment[ 'status' ] !== SimplePaymentPlugin::TRANSACTION_SUCCESS ) return;
+    $gateway = WC()->payment_gateways()->payment_gateways()[ 'simple-payment' ] ?? null;
+    if ( $gateway ) $gateway->gateway_response( absint( $payment[ 'source_id' ] ), false, $payment[ 'id' ] );
+} );
+
 function sp_wc_maybe_failed_order( ) {
 	global $SPWP;
     if ( $payment_id = ( isset( $_REQUEST[ SimplePaymentPlugin::PAYMENT_ID ] ) ? absint( $_REQUEST[ SimplePaymentPlugin::PAYMENT_ID ] ) : null ) ) {
@@ -761,11 +768,15 @@ function sp_wc_gateway_init() {
             $order = wc_get_order( $order_id );
             $engine = $this->get_option( 'engine' ) ? : null;
 
-            $params = self::params( [], array_merge( $order->get_data(), isset( $_REQUEST ) ? $_REQUEST : [] ) );
+            // The request only adds what the order does not have (the card fields): what is
+            // charged is always the order's own total and currency.
+            $params = self::params( [], array_merge( isset( $_REQUEST ) ? $_REQUEST : [], $order->get_data() ) );
+            $params[ SimplePaymentPlugin::AMOUNT ] = $order->get_total();
+            $params[ SimplePaymentPlugin::CURRENCY ] = $order->get_currency();
             $params[ 'source' ] = 'woocommerce';
             $params[ 'source_id' ] = $order_id;
             if ( $amount ) $params[ SimplePaymentPlugin::AMOUNT ] = $amount;
-            if ( isset( $_REQUEST[ 'wc-simple-payment-payment-token' ] ) && $_REQUEST[ 'wc-simple-payment-payment-token' ] ) {
+            if ( !$use_tokens && isset( $_REQUEST[ 'wc-simple-payment-payment-token' ] ) && $_REQUEST[ 'wc-simple-payment-payment-token' ] ) {
 				$tokens = [ $_REQUEST[ 'wc-simple-payment-payment-token' ] ];
 			} elseif ( $use_tokens ) {
                 // TODO: verify if token payment or cc is sent.
@@ -774,6 +785,13 @@ function sp_wc_gateway_init() {
             if ( $transaction_id = $order->get_meta_data( '_sp_transaction_id' ) ) $params[ 'transaction_id' ] = $transaction_id; 
             if ( isset( $tokens ) && count( $tokens ) ) {
                 $wc_token = is_object( $tokens[ 0 ] ) ? $tokens[ 0 ] : WC_Payment_Tokens::get( $tokens[ 0 ] );
+                // A saved card may only be used by the customer it belongs to. The ids are
+                // sequential. Without $use_tokens it was picked in the request.
+                if ( $wc_token && !$use_tokens && ( $wc_token->get_gateway_id() !== $this->id || !get_current_user_id() || $wc_token->get_user_id() !== get_current_user_id() ) ) {
+                    $message = __( 'Invalid payment method. Please choose another one.', 'simple-payment' );
+                    wc_add_notice( $message, 'error' );
+                    return( [ 'result' => 'failure', 'messages' => '<div>' . esc_html( $message ) . '</div>' ] );
+                }
                 if ( $wc_token ) {
                     $token = [];
                     $token[ 'token' ] = $wc_token->get_token();
@@ -854,8 +872,12 @@ function sp_wc_gateway_init() {
             $order->update_meta_data( '_sp_transaction_id', $this->SPWP->payment_id );
 
             if ( $url === true ) {
-                $order->payment_complete( $this->SPWP->payment_id );
                 $payment = SimplePaymentPlugin::instance()->fetch( $this->SPWP->payment_id );
+                // The gateway approved it within this very request, so a gateway that gives no
+                // approval number (e.g. a subscription it manages) is fine here.
+                if ( sp_wc_validate_order_payment( $order, $payment ? array_merge( $payment, [ 'confirmation_code' => $payment[ 'confirmation_code' ] ? : $payment[ 'id' ] ] ) : null ) ) $order->payment_complete( $this->SPWP->payment_id );
+                // The customer was charged, so do not send them back to pay again.
+                else $order->update_status( 'on-hold', sprintf( __( 'Simple Payment: transaction %s was charged, but does not match this order. Please check it before processing.', 'simple-payment' ), $this->SPWP->payment_id ) );
                 $order->update_meta_data( '_sp_confirmation_code', $payment[ 'confirmation_code' ] );
                 $order->update_meta_data( '_sp_transaction_code', $payment[ 'transaction_id' ] );
                 // Remove cart.

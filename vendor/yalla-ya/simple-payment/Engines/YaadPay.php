@@ -85,10 +85,11 @@ class YaadPay extends Engine {
 
   // Confirm a payment server-side with YaadPay using APISign / VERIFY. The returned
   // callback carries the signed transaction fields (Id, CCode, Amount, ACode, Order,
-  // ... , signature); re-posting them with What=VERIFY makes YaadPay recompute the
-  // signature and reject tampered or forged data. Returns the approval code (ACode)
-  // when the signature checks out and the deal is approved, false otherwise. Without a
-  // signature to validate (e.g. a stored row from the cron) there is nothing to verify.
+  // ... , Sign); re-posting them with What=VERIFY makes YaadPay compare them with its own
+  // records and reject tampered or forged data. It answers with a CCode only, so the
+  // approval code (ACode) is taken from the fields it has just confirmed. Returns it when
+  // the deal is approved, false otherwise. Without a signature to validate (e.g. a stored
+  // row from the cron) there is nothing to verify.
   public function verify( $transaction = null ) {
     $data = is_array( $transaction ) ? $transaction : [];
     if ( !empty( $data[ 'transaction_id' ] ) ) $this->transaction = $data[ 'transaction_id' ];
@@ -96,18 +97,20 @@ class YaadPay extends Engine {
 
     // Keep only the gateway-returned fields, as they were returned; drop our own
     // bookkeeping and any credential keys so post() supplies the verification credentials.
-    $params = array_intersect_key( $_REQUEST, $data );
+    $params = array_intersect_key( wp_unslash( $_REQUEST ), $data );
     foreach ( [ 'transaction_id', 'payment_id', 'confirmation_code', 'status', 'description',
       'request', 'response', 'token', 'amount', 'engine', 'source', 'source_id', 'id',
       'op', '_spt', 'target', 'redirect_url', 'redirect_sig', 'retries', 'created', 'updated', 'Masof', 'PassP', 'KEY', 'action', 'What' ] as $k ) unset( $params[ $k ] );
 
     // A signature is required to validate anything.
-    if ( empty( $params[ 'signature' ] ) ) return( false );
+    if ( empty( $params[ 'Sign' ] ) && empty( $params[ 'signature' ] ) ) return( false );
 
     // The signature only proves that a deal is genuine, not that it is the deal of this
     // transaction: another approved (or cheaper) one must not complete it.
-    // Coin is not compared, as pre_process() does not send a currency to YaadPay.
     if ( !isset( $params[ self::PAYMENT_ID ], $params[ 'Amount' ] ) || !$payment_id || (string) $params[ self::PAYMENT_ID ] !== (string) $payment_id || !self::matches( $data, $params[ 'Amount' ] ) ) return( false );
+    // YaadPay charges ILS ( 1 ) unless told otherwise, so that is what a missing Coin means.
+    $currency = !empty( $data[ SimplePayment::CURRENCY ] ) ? $data[ SimplePayment::CURRENCY ] : $this->param( 'currency' );
+    if ( (string) ( $params[ 'Coin' ] ?? 1 ) !== (string) ( $currency ? ( self::CURRENCIES[ $currency ] ?? '' ) : 1 ) ) return( false );
 
     $params[ 'action' ] = 'APISign';
     $params[ 'What' ] = 'VERIFY';
@@ -116,10 +119,7 @@ class YaadPay extends Engine {
     $status = $this->post( $this->api, $params );
     parse_str( $status, $status );
 
-    $ccode = isset( $status[ 'CCode' ] ) ? intval( $status[ 'CCode' ] ) : null;
-    if ( $ccode === 0 && isset( $status[ 'ACode' ] ) && $status[ 'ACode' ] ) {
-      $this->confirmation_code = $status[ 'ACode' ];
-    }
+    $ccode = isset( $status[ 'CCode' ] ) && is_numeric( $status[ 'CCode' ] ) ? intval( $status[ 'CCode' ] ) : null;
 
     $this->save( [
       'payment_id' => $payment_id,
@@ -132,23 +132,19 @@ class YaadPay extends Engine {
     ] );
 
     if ( 0 !== $ccode ) return( false );
-    return( $this->confirmation_code ? $this->confirmation_code : false );
+    // The callback is authentic, but may well be that of a declined deal.
+    if ( !isset( $params[ 'CCode' ] ) || !is_numeric( $params[ 'CCode' ] ) ) return( false );
+    if ( $ccode = intval( $params[ 'CCode' ] ) ) throw new Exception( isset( self::MESSAGES[ $ccode ] ) ? self::MESSAGES[ $ccode ] : ( !empty( $params[ 'errMsg' ] ) ? $params[ 'errMsg' ] : 'ERROR_IN_TRANSACTION' ), $ccode );
+    if ( empty( $params[ 'ACode' ] ) || !is_string( $params[ 'ACode' ] ) ) return( false );
+    return( $this->confirmation_code = $params[ 'ACode' ] );
   }
 
   // Decide whether a callback may complete the payment. Always confirm the callback
-  // with YaadPay server-side (APISign / VERIFY) and fail closed; the request ACode is
-  // never accepted as proof of payment. verify() uses the APISign key when set and
-  // otherwise the API Key that the hosted-page flow already requires.
+  // with YaadPay server-side (APISign / VERIFY) and fail closed; an ACode YaadPay did not
+  // confirm is never accepted as proof of payment. verify() uses the APISign key when set
+  // and otherwise the API Key that the hosted-page flow already requires.
   protected function confirm( $params ) {
-    $code = $this->verify( $params );
-    if ( !$code ) return( false );
-    // The signature validated, so the returned result code is authentic: a non-zero
-    // CCode is a declined/failed transaction and must not complete.
-    if ( isset( $params[ 'CCode' ] ) && intval( $params[ 'CCode' ] ) !== 0 ) {
-      $ccode = intval( $params[ 'CCode' ] );
-      throw new Exception( isset( self::MESSAGES[ $ccode ] ) ? self::MESSAGES[ $ccode ] : ( isset( $params[ 'errMsg' ] ) && $params[ 'errMsg' ] ? $params[ 'errMsg' ] : 'ERROR_IN_TRANSACTION' ), $ccode );
-    }
-    return( $code );
+    return( $this->verify( $params ) );
   }
 
   public function status( $params ) {
@@ -224,13 +220,7 @@ class YaadPay extends Engine {
   }
 
   public function pre_process( $params ) {
-    $currency = isset( $params[ SimplePayment::CURRENCY ] ) && $params[ SimplePayment::CURRENCY ] ? $params[ SimplePayment::CURRENCY ] : $this->param( 'currency' );
-    if ( $currency ) {
-      if ( $currency = self::CURRENCIES[ $currency ] ) $post[ 'Coin' ] = $currency;
-      else throw new Exception( 'CURRENCY_NOT_SUPPORTED_BY_ENGINE', 500 );
-    }
-    if ( $params[ 'token' ] ) return( $this->charge( $params ) ); 
-    // Coin
+    if ( !empty( $params[ 'token' ] ) ) return( $this->charge( $params ) );
     /*if ( isset( $params[ 'payments' ] ) && $params[ 'payments' ] ) {
       if ( $params[ 'payments' ] == 'monthly' ) {
         $this->password = $this->param( 'subscriptions' );
@@ -248,9 +238,16 @@ class YaadPay extends Engine {
     $post = [
       'action' => 'APISign',
       'What' => 'SIGN',
+      'Sign' => 'True', // sign the return as well, see verify()
+      'MoreData' => 'True', // return the Coin
       'Info' => $params[ SimplePayment::PRODUCT ],
       'Amount' => $params[ SimplePayment::AMOUNT ]
     ];
+    $currency = isset( $params[ SimplePayment::CURRENCY ] ) && $params[ SimplePayment::CURRENCY ] ? $params[ SimplePayment::CURRENCY ] : $this->param( 'currency' );
+    if ( $currency ) {
+      if ( !isset( self::CURRENCIES[ $currency ] ) ) throw new Exception( 'CURRENCY_NOT_SUPPORTED_BY_ENGINE', 500 );
+      $post[ 'Coin' ] = self::CURRENCIES[ $currency ];
+    }
 
     // TODO: check payments && tokenize
 //    if ( isset( $params[ 'tokenize' ] ) && $params[ 'tokenize' ] ) {
@@ -430,9 +427,8 @@ class YaadPay extends Engine {
     parse_str( $status, $status );
     $response = $status;
 
-    if ( isset( $status[ 'CCode' ] ) && $status[ 'CCode' ] == 0 && isset( $status[ 'ACode' ] ) && $status[ 'ACode' ] ) {
-      $this->confirmation_code = $status[ 'ACode' ];
-    }
+    $approved = isset( $status[ 'CCode' ] ) && $status[ 'CCode' ] === '0' && !empty( $status[ 'ACode' ] );
+    if ( $approved ) $this->confirmation_code = $status[ 'ACode' ];
     $this->save( [
       'transaction_id' => $this->transaction,
       'url' => $this->api . '#soft',
@@ -443,7 +439,7 @@ class YaadPay extends Engine {
     ] );
 
     // Id=12852058&CCode=0&Amount=10&ACode=0012345&Fild1=freepram&Fild2=freepram&Fild3=freepram&Hesh=49&Bank=6&tashType=&Payments=2&noKPayments=1&nFirstPayment=5&firstPayment=5&TashFirstPayment=&UserId=203269535&Brand=2&Issuer=2&L4digit=0000&firstname=Israel&lastname=Israeli&info=test-api&street=levanon%203&city=netanya&zip=42361&cell=050555555555&email=testsoft%40yaad.net&Coin=1&Tmonth=04&Tyear=2020&CardName=%28%3F%3F%3F%3F%29%20Cal&errMsg= (0)
-    return( $status[ 'CCode' ] == 0 ); // ? $this->confirmation_code : false 
+    return( $approved );
   }
 
 }
